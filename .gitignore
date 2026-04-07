@@ -1,0 +1,24 @@
+# Build artifacts
+build/
+*.app
+.build/
+
+# Python
+__pycache__/
+*.pyc
+python_env/
+*.egg-info/
+
+# macOS
+.DS_Store
+*.swp
+
+# IDE
+.vscode/
+.idea/
+
+# Large model files
+*.pt
+*.bin
+*.onnx
+Transcriber.app/

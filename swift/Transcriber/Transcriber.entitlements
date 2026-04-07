@@ -1,0 +1,17 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <!-- Sandbox выключен для доступа к Accessibility API и запуска Python процесса -->
+    <key>com.apple.security.app-sandbox</key>
+    <false/>
+
+    <!-- Доступ к микрофону -->
+    <key>com.apple.security.device.audio-input</key>
+    <true/>
+
+    <!-- Разрешение на Accessibility (для вставки текста) -->
+    <key>com.apple.security.automation.apple-events</key>
+    <true/>
+</dict>
+</plist>

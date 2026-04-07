@@ -1,0 +1,237 @@
+"""
+Transcriber — ядро распознавания речи.
+Обрабатывает аудиофайлы через GigaAM-v3, включая длинные записи (до 20 минут).
+"""
+
+import os
+import logging
+import tempfile
+import time
+from pathlib import Path
+from typing import Optional
+from concurrent.futures import ThreadPoolExecutor, as_completed
+
+import soundfile as sf
+import numpy as np
+
+from models_manager import ModelsManager, ModelVariant
+
+logger = logging.getLogger(__name__)
+
+# Максимальная длина сегмента для модели (25 секунд)
+MAX_SEGMENT_SECONDS = 25
+# Частота дискретизации для GigaAM
+SAMPLE_RATE = 16000
+
+
+class Transcriber:
+    """Сервис распознавания речи на базе GigaAM-v3."""
+
+    def __init__(self, models_manager: ModelsManager):
+        self.models_manager = models_manager
+        self._executor = ThreadPoolExecutor(max_workers=4)
+
+    def transcribe_file(self, audio_path: str) -> dict:
+        """
+        Распознаёт аудиофайл. Для длинных записей автоматически
+        дробит на сегменты и обрабатывает параллельно.
+
+        Returns:
+            {"text": str, "duration_ms": int, "audio_duration_sec": float}
+        """
+        start_time = time.time()
+
+        model = self.models_manager.get_active_model()
+        if model is None:
+            raise RuntimeError("Модель не загружена. Выберите и загрузите модель в настройках.")
+
+        # Читаем аудио
+        audio_data, sr = sf.read(audio_path)
+
+        # Конвертируем в моно если стерео
+        if len(audio_data.shape) > 1:
+            audio_data = audio_data.mean(axis=1)
+
+        if len(audio_data) == 0:
+            raise ValueError("Записанный WAV-файл пустой.")
+
+        audio_duration_sec = len(audio_data) / sr
+        rms = float(np.sqrt(np.mean(audio_data ** 2)))
+        peak = float(np.max(np.abs(audio_data)))
+        logger.info(
+            f"Аудио: {audio_duration_sec:.1f}s, sr={sr}, "
+            f"frames={len(audio_data)}, RMS={rms:.4f}, peak={peak:.4f}"
+        )
+
+        # Ресемплинг если нужно
+        if sr != SAMPLE_RATE:
+            audio_data = self._resample(audio_data, sr, SAMPLE_RATE)
+            sr = SAMPLE_RATE
+
+        # Выбираем стратегию в зависимости от длины
+        if audio_duration_sec <= MAX_SEGMENT_SECONDS:
+            text = self._transcribe_short(audio_path)
+        else:
+            text = self._transcribe_long(audio_path, audio_data, sr, audio_duration_sec)
+
+        # Пост-обработка
+        text = self._postprocess(text)
+        if not text.strip():
+            raise ValueError("Распознавание не вернуло текст. Проверьте выбранный микрофон и уровень сигнала.")
+
+        elapsed_ms = int((time.time() - start_time) * 1000)
+        logger.info(f"Распознавание завершено за {elapsed_ms}ms: '{text[:100]}...'")
+
+        return {
+            "text": text,
+            "duration_ms": elapsed_ms,
+            "audio_duration_sec": round(audio_duration_sec, 1),
+        }
+
+    def _transcribe_short(self, audio_path: str) -> str:
+        """Распознавание коротких аудио (до 25 сек) — один вызов модели."""
+        model = self.models_manager.get_active_model()
+        try:
+            result = model.transcribe(audio_path)
+            if isinstance(result, list):
+                return " ".join(result)
+            return str(result)
+        except Exception as e:
+            logger.error(f"Ошибка распознавания: {e}")
+            raise
+
+    def _transcribe_long(self, audio_path: str, audio_data: np.ndarray,
+                         sr: int, total_duration: float) -> str:
+        """
+        Распознавание длинных аудио (> 25 сек).
+        Пробуем transcribe_longform, если не получится — дробим вручную.
+        """
+        model = self.models_manager.get_active_model()
+
+        # Сначала пробуем встроенный longform (требует pyannote)
+        try:
+            result = model.transcribe_longform(audio_path)
+            if isinstance(result, list):
+                return " ".join(r if isinstance(r, str) else str(r) for r in result)
+            return str(result)
+        except Exception as e:
+            logger.warning(f"transcribe_longform недоступен ({e}), дробим вручную.")
+
+        # Fallback: дробим на сегменты и обрабатываем параллельно
+        return self._transcribe_chunked(audio_data, sr)
+
+    def _transcribe_chunked(self, audio_data: np.ndarray, sr: int) -> str:
+        """Дробит аудио на сегменты по 25 сек с перекрытием и обрабатывает."""
+        overlap_sec = 1  # 1 секунда перекрытия между сегментами
+        segment_samples = MAX_SEGMENT_SECONDS * sr
+        overlap_samples = overlap_sec * sr
+        step = segment_samples - overlap_samples
+
+        segments = []
+        pos = 0
+        idx = 0
+        while pos < len(audio_data):
+            end = min(pos + segment_samples, len(audio_data))
+            segment = audio_data[pos:end]
+
+            # Минимальная длина сегмента — 0.5 сек
+            if len(segment) >= sr * 0.5:
+                segments.append((idx, segment))
+            idx += 1
+            pos += step
+
+        logger.info(f"Разбито на {len(segments)} сегментов")
+
+        # Обрабатываем сегменты
+        results = [None] * len(segments)
+        for seg_idx, segment_data in segments:
+            text = self._transcribe_segment(segment_data, sr, seg_idx)
+            results[seg_idx] = text
+
+        # Собираем результат, убирая дубликаты на стыках
+        final_parts = []
+        for i, text in enumerate(results):
+            if text is None:
+                continue
+            if i > 0 and final_parts:
+                # Простая дедупликация: если конец предыдущего совпадает с началом текущего
+                text = self._remove_overlap(final_parts[-1], text)
+            final_parts.append(text)
+
+        return " ".join(p for p in final_parts if p.strip())
+
+    def _transcribe_segment(self, audio_data: np.ndarray, sr: int, seg_idx: int) -> str:
+        """Распознаёт один сегмент аудио."""
+        model = self.models_manager.get_active_model()
+
+        # Сохраняем сегмент во временный файл
+        with tempfile.NamedTemporaryFile(suffix=".wav", delete=False) as f:
+            sf.write(f.name, audio_data, sr)
+            tmp_path = f.name
+
+        try:
+            result = model.transcribe(tmp_path)
+            text = " ".join(result) if isinstance(result, list) else str(result)
+            logger.debug(f"Сегмент {seg_idx}: '{text[:50]}...'")
+            return text
+        except Exception as e:
+            logger.error(f"Ошибка распознавания сегмента {seg_idx}: {e}")
+            return ""
+        finally:
+            os.unlink(tmp_path)
+
+    def _remove_overlap(self, prev_text: str, curr_text: str) -> str:
+        """Удаляет дублированные слова на стыке сегментов."""
+        prev_words = prev_text.split()
+        curr_words = curr_text.split()
+
+        if not prev_words or not curr_words:
+            return curr_text
+
+        # Ищем перекрытие (до 5 слов)
+        max_overlap = min(5, len(prev_words), len(curr_words))
+        for overlap_len in range(max_overlap, 0, -1):
+            if prev_words[-overlap_len:] == curr_words[:overlap_len]:
+                return " ".join(curr_words[overlap_len:])
+
+        return curr_text
+
+    def _resample(self, audio: np.ndarray, orig_sr: int, target_sr: int) -> np.ndarray:
+        """Ресемплинг аудио к целевой частоте."""
+        try:
+            import torchaudio
+            import torch
+            tensor = torch.FloatTensor(audio).unsqueeze(0)
+            resampled = torchaudio.functional.resample(tensor, orig_sr, target_sr)
+            return resampled.squeeze(0).numpy()
+        except ImportError:
+            # Fallback через numpy интерполяцию
+            duration = len(audio) / orig_sr
+            target_length = int(duration * target_sr)
+            indices = np.linspace(0, len(audio) - 1, target_length)
+            return np.interp(indices, np.arange(len(audio)), audio)
+
+    def _postprocess(self, text: str) -> str:
+        """Базовая пост-обработка текста."""
+        if not text:
+            return text
+
+        # Убираем множественные пробелы
+        import re
+        text = re.sub(r'\s+', ' ', text).strip()
+
+        # Капитализация первой буквы
+        if text and text[0].islower():
+            text = text[0].upper() + text[1:]
+
+        # Капитализация после точки/!/?
+        text = re.sub(r'([.!?])\s+([a-zа-яё])', lambda m: m.group(1) + ' ' + m.group(2).upper(), text)
+
+        # Убираем пробелы перед знаками препинания
+        text = re.sub(r'\s+([,.!?;:])', r'\1', text)
+
+        # Добавляем точку в конце если нет знака препинания
+        if text and text[-1] not in '.!?…':
+            text += '.'
+
+        return text
