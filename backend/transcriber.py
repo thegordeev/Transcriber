@@ -14,7 +14,7 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 import soundfile as sf
 import numpy as np
 
-from models_manager import ModelsManager, ModelVariant
+from models_manager import ModelsManager, ModelVariant, ModelBackend, LoadedWhisperModel
 
 logger = logging.getLogger(__name__)
 
@@ -40,41 +40,53 @@ class Transcriber:
             {"text": str, "duration_ms": int, "audio_duration_sec": float}
         """
         start_time = time.time()
+        effective_audio_path = audio_path
 
         model = self.models_manager.get_active_model()
         if model is None:
             raise RuntimeError("Модель не загружена. Выберите и загрузите модель в настройках.")
 
-        # Читаем аудио
-        audio_data, sr = sf.read(audio_path)
+        try:
+            audio_data, sr = sf.read(audio_path)
+            if len(audio_data.shape) > 1:
+                audio_data = audio_data.mean(axis=1)
+            if len(audio_data) == 0:
+                raise ValueError("Записанный WAV-файл пустой.")
+            audio_data = audio_data.astype(np.float32, copy=False)
 
-        # Конвертируем в моно если стерео
-        if len(audio_data.shape) > 1:
-            audio_data = audio_data.mean(axis=1)
+            original_duration_sec = len(audio_data) / sr
+            audio_data, trim_info = self._trim_non_speech_edges(audio_data, sr)
+            audio_duration_sec = len(audio_data) / sr
+            if trim_info["changed"]:
+                effective_audio_path = self._write_temp_wav(audio_data, sr)
 
-        if len(audio_data) == 0:
-            raise ValueError("Записанный WAV-файл пустой.")
+            rms = float(np.sqrt(np.mean(audio_data ** 2)))
+            peak = float(np.max(np.abs(audio_data)))
+            logger.info(
+                f"Аудио: {original_duration_sec:.1f}s → {audio_duration_sec:.1f}s, sr={sr}, "
+                f"frames={len(audio_data)}, RMS={rms:.4f}, peak={peak:.4f}, "
+                f"trim_start={trim_info['start_sec']:.2f}s, trim_end={trim_info['end_sec']:.2f}s"
+            )
 
-        audio_duration_sec = len(audio_data) / sr
-        rms = float(np.sqrt(np.mean(audio_data ** 2)))
-        peak = float(np.max(np.abs(audio_data)))
-        logger.info(
-            f"Аудио: {audio_duration_sec:.1f}s, sr={sr}, "
-            f"frames={len(audio_data)}, RMS={rms:.4f}, peak={peak:.4f}"
-        )
+            backend = self.models_manager.get_active_backend()
 
-        # Ресемплинг если нужно
-        if sr != SAMPLE_RATE:
-            audio_data = self._resample(audio_data, sr, SAMPLE_RATE)
-            sr = SAMPLE_RATE
+            if backend == ModelBackend.WHISPER_MLX:
+                text = self._transcribe_whisper(effective_audio_path, model)
+            else:
+                if sr != SAMPLE_RATE:
+                    audio_data = self._resample(audio_data, sr, SAMPLE_RATE)
+                    sr = SAMPLE_RATE
+                if audio_duration_sec <= MAX_SEGMENT_SECONDS:
+                    text = self._transcribe_short(effective_audio_path)
+                else:
+                    text = self._transcribe_long(effective_audio_path, audio_data, sr, audio_duration_sec)
+        finally:
+            if effective_audio_path != audio_path:
+                try:
+                    os.unlink(effective_audio_path)
+                except OSError:
+                    pass
 
-        # Выбираем стратегию в зависимости от длины
-        if audio_duration_sec <= MAX_SEGMENT_SECONDS:
-            text = self._transcribe_short(audio_path)
-        else:
-            text = self._transcribe_long(audio_path, audio_data, sr, audio_duration_sec)
-
-        # Пост-обработка
         text = self._postprocess(text)
         if not text.strip():
             raise ValueError("Распознавание не вернуло текст. Проверьте выбранный микрофон и уровень сигнала.")
@@ -86,6 +98,78 @@ class Transcriber:
             "text": text,
             "duration_ms": elapsed_ms,
             "audio_duration_sec": round(audio_duration_sec, 1),
+        }
+
+    def _transcribe_whisper(self, audio_path: str, model: LoadedWhisperModel) -> str:
+        """Распознавание через Whisper MLX. Модель сама разбивает длинное аудио."""
+        import mlx_whisper
+        logger.info(f"Whisper MLX: транскрибация через {model.model_path}")
+        result = mlx_whisper.transcribe(
+            audio_path,
+            path_or_hf_repo=model.model_path,
+            language="ru",
+            task="transcribe",
+            verbose=False,
+            word_timestamps=False,
+            fp16=True,
+            temperature=0.0,
+            compression_ratio_threshold=2.4,
+            logprob_threshold=-1.0,
+            no_speech_threshold=0.6,
+            condition_on_previous_text=False,
+            hallucination_silence_threshold=1.0,
+        )
+        text = result.get("text", "") if isinstance(result, dict) else str(result)
+        return text.strip()
+
+    def _write_temp_wav(self, audio_data: np.ndarray, sr: int) -> str:
+        with tempfile.NamedTemporaryFile(suffix=".wav", delete=False) as f:
+            sf.write(f.name, audio_data, sr)
+            return f.name
+
+    def _trim_non_speech_edges(self, audio_data: np.ndarray, sr: int) -> tuple[np.ndarray, dict]:
+        """Обрезает тишину по краям, чтобы ASR не додумывал слова на хвосте записи."""
+        if len(audio_data) < int(sr * 0.25):
+            return audio_data, {"changed": False, "start_sec": 0.0, "end_sec": 0.0}
+
+        frame_size = max(1, int(sr * 0.03))
+        hop = max(1, int(sr * 0.01))
+        frame_starts = np.arange(0, max(1, len(audio_data) - frame_size + 1), hop)
+        if len(frame_starts) == 0:
+            return audio_data, {"changed": False, "start_sec": 0.0, "end_sec": 0.0}
+
+        rms_values = np.array([
+            np.sqrt(np.mean(audio_data[start:start + frame_size] ** 2))
+            for start in frame_starts
+        ])
+        peak = float(np.max(np.abs(audio_data)))
+        if peak < 0.001:
+            return audio_data, {"changed": False, "start_sec": 0.0, "end_sec": 0.0}
+
+        noise_floor = float(np.percentile(rms_values, 20))
+        threshold = min(0.025, max(0.0025, noise_floor * 3.0, peak * 0.015))
+        speech_frames = np.flatnonzero(rms_values > threshold)
+        if len(speech_frames) == 0:
+            return audio_data, {"changed": False, "start_sec": 0.0, "end_sec": 0.0}
+
+        padding_start = int(sr * 0.20)
+        padding_end = int(sr * 0.25)
+        start_sample = max(0, int(frame_starts[speech_frames[0]]) - padding_start)
+        end_sample = min(
+            len(audio_data),
+            int(frame_starts[speech_frames[-1]]) + frame_size + padding_end,
+        )
+
+        min_duration = int(sr * 0.35)
+        if end_sample - start_sample < min_duration:
+            return audio_data, {"changed": False, "start_sec": 0.0, "end_sec": 0.0}
+
+        changed = start_sample > 0 or end_sample < len(audio_data)
+        trimmed = audio_data[start_sample:end_sample] if changed else audio_data
+        return trimmed, {
+            "changed": changed,
+            "start_sec": start_sample / sr,
+            "end_sec": (len(audio_data) - end_sample) / sr,
         }
 
     def _transcribe_short(self, audio_path: str) -> str:

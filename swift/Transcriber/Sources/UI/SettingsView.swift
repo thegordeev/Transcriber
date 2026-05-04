@@ -82,9 +82,6 @@ struct GeneralSettingsTab: View {
 
             Divider()
 
-            // Дополнительные настройки
-            Toggle("Восстанавливать буфер обмена после вставки", isOn: $appState.restoreClipboard)
-
             Toggle("Звуковые уведомления", isOn: $appState.soundNotifications)
         }
         .padding(20)
@@ -150,9 +147,15 @@ struct ModelSettingsTab: View {
     }
 
     static let defaultModels: [ModelDisplayInfo] = [
+        ModelDisplayInfo(id: "whisper_large_v3_turbo", name: "Whisper large-v3-turbo",
+                         description: "Лучший вариант для Apple Silicon: быстрая модель со встроенной пунктуацией. Рекомендуется.",
+                         sizeMB: 1500, isDownloaded: false, isActive: true),
+        ModelDisplayInfo(id: "whisper_large_v3", name: "Whisper large-v3",
+                         description: "Полная large-v3 без turbo. Точнее на сложной речи, но медленнее и тяжелее.",
+                         sizeMB: 3100, isDownloaded: false, isActive: false),
         ModelDisplayInfo(id: "v3_e2e_rnnt", name: "GigaAM v3 E2E RNNT",
-                         description: "End-to-end модель со встроенной пунктуацией. Рекомендуется.",
-                         sizeMB: 450, isDownloaded: false, isActive: true),
+                         description: "End-to-end модель со встроенной пунктуацией.",
+                         sizeMB: 450, isDownloaded: false, isActive: false),
         ModelDisplayInfo(id: "v3_e2e_ctc", name: "GigaAM v3 E2E CTC",
                          description: "End-to-end CTC-модель. Быстрее, чуть менее точная.",
                          sizeMB: 450, isDownloaded: false, isActive: false),
@@ -170,7 +173,7 @@ struct ModelSettingsTab: View {
                 .font(.headline)
                 .padding(.bottom, 8)
 
-            Text("Модели семейства GigaAM-v3 от AI-Sage. Скачиваются один раз и сохраняются локально (~450 МБ каждая).")
+            Text("Whisper MLX — основной движок для Apple Silicon. GigaAM-модели доступны как альтернатива.")
                 .font(.caption)
                 .foregroundColor(.secondary)
                 .padding(.bottom, 16)
@@ -182,6 +185,10 @@ struct ModelSettingsTab: View {
                     isSelected: appState.activeModelID == model.id,
                     onSelect: {
                         appState.activeModelID = model.id
+                        NotificationCenter.default.post(
+                            name: .transcriptionModelChanged,
+                            object: model.id
+                        )
                     }
                 )
                 if model.id != models.last?.id {
@@ -195,7 +202,7 @@ struct ModelSettingsTab: View {
             HStack {
                 Image(systemName: "internaldrive")
                     .foregroundColor(.secondary)
-                Text("Модели хранятся в ~/.cache/gigaam/")
+                Text("Whisper: ~/.cache/whisper_mlx/ · GigaAM: ~/.cache/gigaam/")
                     .font(.caption)
                     .foregroundColor(.secondary)
             }

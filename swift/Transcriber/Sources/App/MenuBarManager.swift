@@ -17,10 +17,12 @@ class MenuBarManager: NSObject {
     private var cancellables = Set<AnyCancellable>()
 
     private let models: [(id: String, name: String)] = [
-        ("v3_e2e_rnnt", "v3 E2E RNNT (рекомендуется)"),
-        ("v3_e2e_ctc",  "v3 E2E CTC"),
-        ("v3_rnnt",     "v3 RNNT"),
-        ("v3_ctc",      "v3 CTC"),
+        ("whisper_large_v3_turbo", "Whisper large-v3-turbo (рекомендуется)"),
+        ("whisper_large_v3", "Whisper large-v3"),
+        ("v3_e2e_rnnt", "GigaAM v3 E2E RNNT"),
+        ("v3_e2e_ctc",  "GigaAM v3 E2E CTC"),
+        ("v3_rnnt",     "GigaAM v3 RNNT"),
+        ("v3_ctc",      "GigaAM v3 CTC"),
     ]
 
     init(appState: AppState, delegate: MenuBarDelegate) {

@@ -5,6 +5,7 @@ import AVFoundation
 
 extension Notification.Name {
     static let launchAtLoginChanged = Notification.Name("launchAtLoginChanged")
+    static let transcriptionModelChanged = Notification.Name("transcriptionModelChanged")
 }
 
 class AppDelegate: NSObject, NSApplicationDelegate {
@@ -21,9 +22,6 @@ class AppDelegate: NSObject, NSApplicationDelegate {
 
     // Python backend process
     private var backendProcess: Process?
-
-    // Приложение, которое было активно до начала записи
-    private var previousFrontmostApp: NSRunningApplication?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         // Инициализируем сервисы
@@ -51,6 +49,15 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             queue: .main
         ) { [weak self] _ in
             self?.updateLaunchAtLogin()
+        }
+
+        NotificationCenter.default.addObserver(
+            forName: .transcriptionModelChanged,
+            object: nil,
+            queue: .main
+        ) { [weak self] notification in
+            guard let modelID = notification.object as? String else { return }
+            self?.activateModel(modelID)
         }
 
         // Регистрируем хоткей
@@ -102,10 +109,6 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             return
         }
 
-        // Сохраняем текущее активное приложение ДО показа панели,
-        // чтобы после транскрипции вернуть в него фокус и вставить текст
-        previousFrontmostApp = NSWorkspace.shared.frontmostApplication
-
         do {
             try audioRecorder.startRecording(
                 deviceID: appState.selectedInputDeviceID,
@@ -117,7 +120,6 @@ class AppDelegate: NSObject, NSApplicationDelegate {
                 }
             }
         } catch {
-            previousFrontmostApp = nil
             appState.recordingState = .error(error.localizedDescription)
             recordingPanel.showError(error.localizedDescription)
             NSLog("Transcriber startRecording failed: %@", error.localizedDescription)
@@ -149,7 +151,6 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         audioRecorder.stopRecording { [weak self] audioURL in
             guard let self = self, let audioURL = audioURL else {
                 DispatchQueue.main.async {
-                    self?.previousFrontmostApp = nil
                     self?.appState.recordingState = .error("Не удалось записать звук")
                     self?.recordingPanel.showError("Нет данных с микрофона")
                     NSLog("Transcriber stopRecording: no audio file produced")
@@ -177,34 +178,21 @@ class AppDelegate: NSObject, NSApplicationDelegate {
 
                         self.appState.lastTranscription = text
 
-                        // Возвращаем фокус в приложение, которое было активно до записи.
-                        // Это нужно чтобы симуляция ⌘V попала в нужное текстовое поле,
-                        // а не в панель записи или другое случайное окно.
-                        if let prevApp = self.previousFrontmostApp, !prevApp.isTerminated {
-                            prevApp.activate(options: .activateIgnoringOtherApps)
-                        }
-                        self.previousFrontmostApp = nil
-
-                        let insertResult = self.textInserter.insertText(text, restoreClipboard: self.appState.restoreClipboard)
-                        switch insertResult {
-                        case .pasted:
+                        let copyResult = self.textInserter.copyText(text)
+                        switch copyResult {
+                        case .copied:
                             self.appState.recordingState = .done
-                            self.recordingPanel.showDone("Текст вставлен")
-                        case .copiedOnly(let message):
-                            self.appState.recordingState = .error(message)
-                            self.recordingPanel.showError("Текст в буфере, но вставка запрещена")
-                            NSLog("Transcriber paste skipped: %@", message)
+                            self.recordingPanel.showDone("Скопировано")
                         case .failed(let message):
                             self.appState.recordingState = .error(message)
                             self.recordingPanel.showError(message)
-                            NSLog("Transcriber paste failed: %@", message)
+                            NSLog("Transcriber copy failed: %@", message)
                         }
 
                         // Удаляем временный файл
                         try? FileManager.default.removeItem(at: audioURL)
 
                     case .failure(let error):
-                        self.previousFrontmostApp = nil
                         self.appState.recordingState = .error(error.localizedDescription)
                         self.recordingPanel.showError("Ошибка: \(error.localizedDescription)")
                         try? FileManager.default.removeItem(at: audioURL)
@@ -321,9 +309,12 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         transcriptionService.healthCheck { [weak self] health in
             if let health {
                 DispatchQueue.main.async {
-                    self?.appState.backendReady = true
-                    self?.appState.modelLoaded = health.model_loaded
-                    if health.model_loaded {
+                    guard let self else { return }
+                    self.appState.backendReady = true
+                    self.appState.modelLoaded = health.model_loaded
+                    if health.model_loaded, health.active_model != self.appState.activeModelID {
+                        self.activateModel(self.appState.activeModelID)
+                    } else if health.model_loaded {
                         print("Backend готов к работе")
                         NSLog("Transcriber backend health ok: model loaded")
                     } else {
@@ -370,14 +361,10 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         // Проверяем статус микрофона — запрашиваем ТОЛЬКО если не определено (первый запуск)
         // Если уже разрешено или отклонено — ничего не делаем
         let micStatus = AVCaptureDevice.authorizationStatus(for: .audio)
-        NSLog("Transcriber permissions: microphone=%ld accessibility=%@", micStatus.rawValue, TextInserter.isAccessibilityGranted ? "granted" : "missing")
+        NSLog("Transcriber permissions: microphone=%ld", micStatus.rawValue)
         if micStatus == .notDetermined {
             AVCaptureDevice.requestAccess(for: .audio) { _ in }
         }
-        if !TextInserter.isAccessibilityGranted {
-            TextInserter.requestAccessibility()
-        }
-        // Accessibility и Input Monitoring — уже запрошены через HotkeyManager.register()
     }
 
     private func showPermissionAlert(title: String, message: String) {
@@ -401,13 +388,7 @@ extension AppDelegate: MenuBarDelegate {
     }
 
     func menuBarDidSelectModel(_ modelID: String) {
-        appState.activeModelID = modelID
-        appState.modelLoaded = false
-        transcriptionService.activateModel(modelID: modelID) { [weak self] success in
-            DispatchQueue.main.async {
-                self?.appState.modelLoaded = success
-            }
-        }
+        activateModel(modelID)
     }
 
     func menuBarDidRequestSettings() {
@@ -416,5 +397,22 @@ extension AppDelegate: MenuBarDelegate {
 
     func menuBarDidRequestQuit() {
         NSApplication.shared.terminate(nil)
+    }
+}
+
+private extension AppDelegate {
+    func activateModel(_ modelID: String) {
+        appState.activeModelID = modelID
+        appState.modelLoaded = false
+        transcriptionService.activateModel(modelID: modelID) { [weak self] success in
+            DispatchQueue.main.async {
+                self?.appState.modelLoaded = success
+                if !success {
+                    self?.appState.recordingState = .error("Не удалось загрузить модель")
+                    self?.recordingPanel.showError("Не удалось загрузить модель")
+                    NSLog("Transcriber model activation failed: %@", modelID)
+                }
+            }
+        }
     }
 }

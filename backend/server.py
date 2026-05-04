@@ -11,6 +11,19 @@ import shutil
 from pathlib import Path
 from contextlib import asynccontextmanager
 
+
+def _ensure_tool_path():
+    extra_paths = ["/opt/homebrew/bin", "/usr/local/bin", "/opt/local/bin"]
+    current = os.environ.get("PATH", "")
+    parts = current.split(os.pathsep) if current else []
+    for extra in extra_paths:
+        if extra not in parts:
+            parts.append(extra)
+    os.environ["PATH"] = os.pathsep.join(parts)
+
+
+_ensure_tool_path()
+
 from fastapi import FastAPI, UploadFile, File, HTTPException
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel
@@ -39,7 +52,7 @@ async def lifespan(app: FastAPI):
     logger.info("Transcriber backend запускается...")
 
     # Пробуем загрузить модель по умолчанию
-    default_variant = ModelVariant.V3_E2E_RNNT
+    default_variant = ModelVariant.WHISPER_LARGE_V3_TURBO
     try:
         models_manager.download_model(default_variant)
         models_manager.load_model(default_variant)

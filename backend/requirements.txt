@@ -11,3 +11,5 @@ omegaconf>=2.3.0
 soundfile>=0.12.0
 numpy>=1.26.0
 pydantic>=2.0.0
+mlx-whisper>=0.4.0
+huggingface-hub>=0.24.0

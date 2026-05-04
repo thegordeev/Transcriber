@@ -66,6 +66,6 @@ class AppState: ObservableObject {
 
         self.maxRecordingDuration = defaults.object(forKey: "maxRecordingDuration") as? TimeInterval ?? 1200 // 20 мин
         self.selectedInputDeviceID = defaults.string(forKey: "selectedInputDeviceID")
-        self.activeModelID = defaults.string(forKey: "activeModelID") ?? "v3_e2e_rnnt"
+        self.activeModelID = defaults.string(forKey: "activeModelID") ?? "whisper_large_v3_turbo"
     }
 }
