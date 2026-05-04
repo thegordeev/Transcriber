@@ -6,14 +6,14 @@
     <string>com.gordeev.Transcriber</string>
 
     <key>CFBundleName</key>
-    <string>Transcriber</string>
+    <string>Transcriber v2</string>
     <key>CFBundleDisplayName</key>
-    <string>Transcriber</string>
+    <string>Transcriber v2</string>
 
     <key>CFBundleShortVersionString</key>
-    <string>1.0.0</string>
+    <string>2.0.0</string>
     <key>CFBundleVersion</key>
-    <string>1</string>
+    <string>2</string>
 
     <key>CFBundleExecutable</key>
     <string>Transcriber</string>

@@ -43,6 +43,11 @@ WHISPER_HF_REPO: dict[ModelVariant, str] = {
     ModelVariant.WHISPER_LARGE_V3: "mlx-community/whisper-large-v3-mlx",
 }
 
+DUAL_ASR_VARIANTS: tuple[ModelVariant, ModelVariant] = (
+    ModelVariant.WHISPER_LARGE_V3,
+    ModelVariant.V3_E2E_RNNT,
+)
+
 
 @dataclass
 class ModelInfo:
@@ -123,6 +128,8 @@ class ModelsManager:
     def __init__(self):
         self._active_model: Optional[ModelVariant] = None
         self._loaded_model = None
+        self._loaded_models: dict[ModelVariant, object] = {}
+        self._active_models: set[ModelVariant] = set()
         CACHE_DIR.mkdir(parents=True, exist_ok=True)
         WHISPER_CACHE_DIR.mkdir(parents=True, exist_ok=True)
         self._update_download_status()
@@ -168,7 +175,7 @@ class ModelsManager:
                 "approximate_size_mb": info.approximate_size_mb,
                 "is_downloaded": info.is_downloaded,
                 "is_loaded": info.is_loaded,
-                "is_active": self._active_model == variant,
+                "is_active": variant in self._active_models or self._active_model == variant,
             })
         return result
 
@@ -210,17 +217,28 @@ class ModelsManager:
             return False
 
     def load_model(self, variant: ModelVariant):
-        if self._active_model == variant and self._loaded_model is not None:
+        if variant in self._loaded_models:
             logger.info(f"Модель {variant.value} уже загружена.")
-            return self._loaded_model
-
-        if self._loaded_model is not None:
-            self.unload_model()
+            self._active_model = variant
+            self._loaded_model = self._loaded_models[variant]
+            return self._loaded_models[variant]
 
         info = MODEL_REGISTRY[variant]
         if info.backend == ModelBackend.WHISPER_MLX:
             return self._load_whisper(variant)
         return self._load_gigaam(variant)
+
+    def load_dual_asr_models(self):
+        loaded = {}
+        for variant in DUAL_ASR_VARIANTS:
+            if not MODEL_REGISTRY[variant].is_downloaded:
+                if not self.download_model(variant):
+                    raise RuntimeError(f"Не удалось скачать модель {variant.value}")
+            loaded[variant] = self.load_model(variant)
+        self._active_models = set(DUAL_ASR_VARIANTS)
+        self._active_model = None
+        self._loaded_model = None
+        return loaded
 
     def _load_whisper(self, variant: ModelVariant):
         model_dir = self._whisper_model_dir(variant)
@@ -228,6 +246,7 @@ class ModelsManager:
             raise RuntimeError(f"Whisper-модель {variant.value} не скачана: {model_dir}")
 
         loaded = LoadedWhisperModel(model_path=str(model_dir), variant=variant)
+        self._loaded_models[variant] = loaded
         self._loaded_model = loaded
         self._active_model = variant
         MODEL_REGISTRY[variant].is_loaded = True
@@ -252,6 +271,7 @@ class ModelsManager:
 
             self._patch_load_audio()
 
+            self._loaded_models[variant] = model
             self._loaded_model = model
             self._active_model = variant
             MODEL_REGISTRY[variant].is_loaded = True
@@ -287,6 +307,10 @@ class ModelsManager:
         logger.info(f"load_audio patched in {patched} module(s) — ffmpeg не нужен")
 
     def unload_model(self):
+        for variant in list(self._loaded_models):
+            MODEL_REGISTRY[variant].is_loaded = False
+        self._loaded_models = {}
+        self._active_models = set()
         if self._active_model is not None:
             MODEL_REGISTRY[self._active_model].is_loaded = False
         self._loaded_model = None
@@ -303,6 +327,12 @@ class ModelsManager:
 
     def get_active_model(self):
         return self._loaded_model
+
+    def get_loaded_model(self, variant: ModelVariant):
+        return self._loaded_models.get(variant)
+
+    def are_dual_asr_models_loaded(self) -> bool:
+        return all(variant in self._loaded_models for variant in DUAL_ASR_VARIANTS)
 
     def get_active_variant(self) -> Optional[ModelVariant]:
         return self._active_model

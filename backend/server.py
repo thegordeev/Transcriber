@@ -24,11 +24,17 @@ def _ensure_tool_path():
 
 _ensure_tool_path()
 
-from fastapi import FastAPI, UploadFile, File, HTTPException
+from fastapi import FastAPI, UploadFile, File, Form, HTTPException
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel
 
-from models_manager import ModelsManager, ModelVariant, MODEL_REGISTRY
+from models_manager import DUAL_ASR_VARIANTS, ModelsManager, ModelVariant, MODEL_REGISTRY
+from postprocessor import (
+    DEFAULT_LLM_ENDPOINT,
+    DEFAULT_LLM_MODEL,
+    DEFAULT_LLM_PROMPT,
+    PostprocessorSettings,
+)
 from transcriber import Transcriber
 
 # Настройка логирования
@@ -51,15 +57,12 @@ async def lifespan(app: FastAPI):
     """Загружаем модель по умолчанию при старте."""
     logger.info("Transcriber backend запускается...")
 
-    # Пробуем загрузить модель по умолчанию
-    default_variant = ModelVariant.WHISPER_LARGE_V3_TURBO
     try:
-        models_manager.download_model(default_variant)
-        models_manager.load_model(default_variant)
-        logger.info(f"Модель {default_variant.value} готова к работе.")
+        models_manager.load_dual_asr_models()
+        logger.info("Dual-ASR модели готовы к работе: %s", [v.value for v in DUAL_ASR_VARIANTS])
     except Exception as e:
-        logger.warning(f"Не удалось загрузить модель при старте: {e}")
-        logger.warning("Модель будет загружена при первом запросе.")
+        logger.warning(f"Не удалось загрузить dual-ASR модели при старте: {e}")
+        logger.warning("Модели будут загружены при следующем запуске backend.")
 
     yield
 
@@ -98,6 +101,7 @@ class StatusResponse(BaseModel):
     status: str
     active_model: str | None
     model_loaded: bool
+    loaded_models: list[str] = []
 
 
 class ErrorResponse(BaseModel):
@@ -110,24 +114,30 @@ class ErrorResponse(BaseModel):
 @app.get("/health")
 async def health():
     """Health check."""
-    active = models_manager.get_active_variant()
     return StatusResponse(
         status="ok",
-        active_model=active.value if active else None,
-        model_loaded=models_manager.get_active_model() is not None,
+        active_model="dual_asr_v2",
+        model_loaded=models_manager.are_dual_asr_models_loaded(),
+        loaded_models=[v.value for v in DUAL_ASR_VARIANTS if models_manager.get_loaded_model(v) is not None],
     )
 
 
 @app.post("/transcribe", response_model=TranscriptionResponse)
-async def transcribe_audio(file: UploadFile = File(...)):
+async def transcribe_audio(
+    file: UploadFile = File(...),
+    llm_enabled: bool = Form(False),
+    llm_endpoint: str = Form(DEFAULT_LLM_ENDPOINT),
+    llm_model: str = Form(DEFAULT_LLM_MODEL),
+    llm_prompt: str = Form(DEFAULT_LLM_PROMPT),
+):
     """
     Принимает аудиофайл (WAV), возвращает распознанный текст.
     Поддерживает записи до 20 минут — длинные аудио дробятся автоматически.
     """
-    if models_manager.get_active_model() is None:
+    if not models_manager.are_dual_asr_models_loaded():
         raise HTTPException(
             status_code=503,
-            detail="Модель не загружена. Активируйте модель через /models/{model_id}/activate",
+            detail="Dual-ASR модели не загружены.",
         )
 
     # Сохраняем загруженный файл во временную директорию
@@ -137,7 +147,13 @@ async def transcribe_audio(file: UploadFile = File(...)):
         tmp_path = tmp.name
 
     try:
-        result = transcriber.transcribe_file(tmp_path)
+        settings = PostprocessorSettings(
+            enabled=llm_enabled,
+            endpoint=llm_endpoint.strip() or DEFAULT_LLM_ENDPOINT,
+            model=llm_model.strip() or DEFAULT_LLM_MODEL,
+            prompt=llm_prompt.strip() or DEFAULT_LLM_PROMPT,
+        )
+        result = transcriber.transcribe_file(tmp_path, postprocessor_settings=settings)
         return TranscriptionResponse(**result)
     except Exception as e:
         logger.error(f"Ошибка транскрипции: {e}", exc_info=True)

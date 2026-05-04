@@ -3,6 +3,24 @@ import Combine
 
 /// Центральное хранилище состояния приложения
 class AppState: ObservableObject {
+    static let defaultLLMEndpoint = "http://127.0.0.1:11434/v1/chat/completions"
+    static let defaultLLMModel = "qwen3:14b"
+    static let defaultLLMPrompt = """
+Ты редактор транскрипции. У тебя есть два результата распознавания одного и того же аудио.
+
+Задача:
+- собрать один финальный текст;
+- сохранить смысл сказанного;
+- исправить только очевидные ошибки распознавания речи;
+- восстановить пунктуацию и капитализацию;
+- сохранить английские слова, названия продуктов, сайтов, приложений и UI-тексты на английском;
+- не переводить английские вставки на русский;
+- не добавлять факты, которых нет в вариантах;
+- если варианты конфликтуют, предпочитай GigaAM для русского текста и Whisper для английских слов, брендов и коротких UI-фраз.
+
+Верни только финальный текст без комментариев.
+"""
+
     // MARK: - Состояние записи
     enum RecordingState {
         case idle
@@ -38,11 +56,20 @@ class AppState: ObservableObject {
     @Published var selectedInputDeviceID: String? {
         didSet { UserDefaults.standard.set(selectedInputDeviceID, forKey: "selectedInputDeviceID") }
     }
-
-    // MARK: - Модель
-    @Published var activeModelID: String {
-        didSet { UserDefaults.standard.set(activeModelID, forKey: "activeModelID") }
+    @Published var llmPostprocessorEnabled: Bool {
+        didSet { UserDefaults.standard.set(llmPostprocessorEnabled, forKey: "llmPostprocessorEnabled") }
     }
+    @Published var llmPostprocessorEndpoint: String {
+        didSet { UserDefaults.standard.set(llmPostprocessorEndpoint, forKey: "llmPostprocessorEndpoint") }
+    }
+    @Published var llmPostprocessorModel: String {
+        didSet { UserDefaults.standard.set(llmPostprocessorModel, forKey: "llmPostprocessorModel") }
+    }
+    @Published var llmPostprocessorPrompt: String {
+        didSet { UserDefaults.standard.set(llmPostprocessorPrompt, forKey: "llmPostprocessorPrompt") }
+    }
+
+    // MARK: - Backend
     @Published var modelLoaded: Bool = false
     @Published var backendReady: Bool = false
 
@@ -66,6 +93,9 @@ class AppState: ObservableObject {
 
         self.maxRecordingDuration = defaults.object(forKey: "maxRecordingDuration") as? TimeInterval ?? 1200 // 20 мин
         self.selectedInputDeviceID = defaults.string(forKey: "selectedInputDeviceID")
-        self.activeModelID = defaults.string(forKey: "activeModelID") ?? "whisper_large_v3_turbo"
+        self.llmPostprocessorEnabled = defaults.object(forKey: "llmPostprocessorEnabled") as? Bool ?? false
+        self.llmPostprocessorEndpoint = defaults.string(forKey: "llmPostprocessorEndpoint") ?? Self.defaultLLMEndpoint
+        self.llmPostprocessorModel = defaults.string(forKey: "llmPostprocessorModel") ?? Self.defaultLLMModel
+        self.llmPostprocessorPrompt = defaults.string(forKey: "llmPostprocessorPrompt") ?? Self.defaultLLMPrompt
     }
 }

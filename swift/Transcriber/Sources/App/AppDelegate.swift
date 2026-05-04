@@ -5,7 +5,6 @@ import AVFoundation
 
 extension Notification.Name {
     static let launchAtLoginChanged = Notification.Name("launchAtLoginChanged")
-    static let transcriptionModelChanged = Notification.Name("transcriptionModelChanged")
 }
 
 class AppDelegate: NSObject, NSApplicationDelegate {
@@ -49,15 +48,6 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             queue: .main
         ) { [weak self] _ in
             self?.updateLaunchAtLogin()
-        }
-
-        NotificationCenter.default.addObserver(
-            forName: .transcriptionModelChanged,
-            object: nil,
-            queue: .main
-        ) { [weak self] notification in
-            guard let modelID = notification.object as? String else { return }
-            self?.activateModel(modelID)
         }
 
         // Регистрируем хоткей
@@ -312,9 +302,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
                     guard let self else { return }
                     self.appState.backendReady = true
                     self.appState.modelLoaded = health.model_loaded
-                    if health.model_loaded, health.active_model != self.appState.activeModelID {
-                        self.activateModel(self.appState.activeModelID)
-                    } else if health.model_loaded {
+                    if health.model_loaded {
                         print("Backend готов к работе")
                         NSLog("Transcriber backend health ok: model loaded")
                     } else {
@@ -387,32 +375,11 @@ extension AppDelegate: MenuBarDelegate {
         toggleRecording()
     }
 
-    func menuBarDidSelectModel(_ modelID: String) {
-        activateModel(modelID)
-    }
-
     func menuBarDidRequestSettings() {
         SettingsWindowController.show(appState: appState)
     }
 
     func menuBarDidRequestQuit() {
         NSApplication.shared.terminate(nil)
-    }
-}
-
-private extension AppDelegate {
-    func activateModel(_ modelID: String) {
-        appState.activeModelID = modelID
-        appState.modelLoaded = false
-        transcriptionService.activateModel(modelID: modelID) { [weak self] success in
-            DispatchQueue.main.async {
-                self?.appState.modelLoaded = success
-                if !success {
-                    self?.appState.recordingState = .error("Не удалось загрузить модель")
-                    self?.recordingPanel.showError("Не удалось загрузить модель")
-                    NSLog("Transcriber model activation failed: %@", modelID)
-                }
-            }
-        }
     }
 }

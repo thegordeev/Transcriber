@@ -13,13 +13,13 @@ struct SettingsView: View {
                     Label("Основные", systemImage: "gear")
                 }
 
-            ModelSettingsTab()
+            ProcessingSettingsTab()
                 .environmentObject(appState)
                 .tabItem {
-                    Label("Модель", systemImage: "brain")
+                    Label("Обработка", systemImage: "brain")
                 }
         }
-        .frame(width: 480, height: 360)
+        .frame(width: 560, height: 520)
     }
 }
 
@@ -131,127 +131,61 @@ struct HotkeyRecorderView: View {
     }
 }
 
-// MARK: - Вкладка «Модель»
+// MARK: - Вкладка «Обработка»
 
-struct ModelSettingsTab: View {
+struct ProcessingSettingsTab: View {
     @EnvironmentObject var appState: AppState
-    @State private var models: [ModelDisplayInfo] = defaultModels
-
-    struct ModelDisplayInfo: Identifiable {
-        let id: String
-        let name: String
-        let description: String
-        let sizeMB: Int
-        var isDownloaded: Bool
-        var isActive: Bool
-    }
-
-    static let defaultModels: [ModelDisplayInfo] = [
-        ModelDisplayInfo(id: "whisper_large_v3_turbo", name: "Whisper large-v3-turbo",
-                         description: "Лучший вариант для Apple Silicon: быстрая модель со встроенной пунктуацией. Рекомендуется.",
-                         sizeMB: 1500, isDownloaded: false, isActive: true),
-        ModelDisplayInfo(id: "whisper_large_v3", name: "Whisper large-v3",
-                         description: "Полная large-v3 без turbo. Точнее на сложной речи, но медленнее и тяжелее.",
-                         sizeMB: 3100, isDownloaded: false, isActive: false),
-        ModelDisplayInfo(id: "v3_e2e_rnnt", name: "GigaAM v3 E2E RNNT",
-                         description: "End-to-end модель со встроенной пунктуацией.",
-                         sizeMB: 450, isDownloaded: false, isActive: false),
-        ModelDisplayInfo(id: "v3_e2e_ctc", name: "GigaAM v3 E2E CTC",
-                         description: "End-to-end CTC-модель. Быстрее, чуть менее точная.",
-                         sizeMB: 450, isDownloaded: false, isActive: false),
-        ModelDisplayInfo(id: "v3_rnnt", name: "GigaAM v3 RNNT",
-                         description: "Базовая RNNT без встроенной пунктуации.",
-                         sizeMB: 450, isDownloaded: false, isActive: false),
-        ModelDisplayInfo(id: "v3_ctc", name: "GigaAM v3 CTC",
-                         description: "Базовая CTC без встроенной пунктуации.",
-                         sizeMB: 450, isDownloaded: false, isActive: false),
-    ]
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 0) {
-            Text("Модели распознавания речи")
+        VStack(alignment: .leading, spacing: 12) {
+            Text("Распознавание и редактор")
                 .font(.headline)
-                .padding(.bottom, 8)
 
-            Text("Whisper MLX — основной движок для Apple Silicon. GigaAM-модели доступны как альтернатива.")
+            Text("ASR-стек фиксирован: Whisper large-v3 + GigaAM v3 E2E RNNT. Оба варианта передаются редактору, если он включен.")
                 .font(.caption)
                 .foregroundColor(.secondary)
-                .padding(.bottom, 16)
 
-            // Список моделей
-            ForEach(models) { model in
-                ModelRowView(
-                    model: model,
-                    isSelected: appState.activeModelID == model.id,
-                    onSelect: {
-                        appState.activeModelID = model.id
-                        NotificationCenter.default.post(
-                            name: .transcriptionModelChanged,
-                            object: model.id
-                        )
-                    }
-                )
-                if model.id != models.last?.id {
-                    Divider().padding(.vertical, 4)
-                }
+            Toggle("Улучшать результат через LLM", isOn: $appState.llmPostprocessorEnabled)
+
+            VStack(alignment: .leading, spacing: 6) {
+                Text("Endpoint")
+                    .font(.caption)
+                    .foregroundColor(.secondary)
+                TextField("OpenAI-compatible endpoint", text: $appState.llmPostprocessorEndpoint)
+                    .textFieldStyle(.roundedBorder)
             }
 
-            Spacer()
-
-            // Информация о хранилище
-            HStack {
-                Image(systemName: "internaldrive")
+            VStack(alignment: .leading, spacing: 6) {
+                Text("Модель")
+                    .font(.caption)
                     .foregroundColor(.secondary)
-                Text("Whisper: ~/.cache/whisper_mlx/ · GigaAM: ~/.cache/gigaam/")
+                TextField("qwen3:14b", text: $appState.llmPostprocessorModel)
+                    .textFieldStyle(.roundedBorder)
+            }
+
+            VStack(alignment: .leading, spacing: 6) {
+                Text("Промпт редактора")
+                    .font(.caption)
+                    .foregroundColor(.secondary)
+                TextEditor(text: $appState.llmPostprocessorPrompt)
+                    .font(.system(size: 12))
+                    .frame(minHeight: 240)
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 6)
+                            .stroke(Color.gray.opacity(0.25), lineWidth: 1)
+                    )
+            }
+
+            HStack {
+                Button("Сбросить промпт") {
+                    appState.llmPostprocessorPrompt = AppState.defaultLLMPrompt
+                }
+                Spacer()
+                Text("Если LLM недоступна, текст вернется без улучшения.")
                     .font(.caption)
                     .foregroundColor(.secondary)
             }
         }
         .padding(20)
-    }
-}
-
-struct ModelRowView: View {
-    let model: ModelSettingsTab.ModelDisplayInfo
-    let isSelected: Bool
-    let onSelect: () -> Void
-
-    var body: some View {
-        HStack(alignment: .top, spacing: 12) {
-            // Радиокнопка
-            Image(systemName: isSelected ? "checkmark.circle.fill" : "circle")
-                .foregroundColor(isSelected ? .accentColor : .secondary)
-                .font(.system(size: 18))
-                .onTapGesture { onSelect() }
-
-            VStack(alignment: .leading, spacing: 2) {
-                HStack {
-                    Text(model.name)
-                        .font(.system(size: 13, weight: .medium))
-
-                    if isSelected {
-                        Text("Активна")
-                            .font(.caption2)
-                            .padding(.horizontal, 6)
-                            .padding(.vertical, 2)
-                            .background(Color.accentColor.opacity(0.2))
-                            .cornerRadius(4)
-                    }
-                }
-
-                Text(model.description)
-                    .font(.caption)
-                    .foregroundColor(.secondary)
-
-                Text("~\(model.sizeMB) МБ")
-                    .font(.caption2)
-                    .foregroundColor(.secondary)
-            }
-
-            Spacer()
-        }
-        .padding(.vertical, 4)
-        .contentShape(Rectangle())
-        .onTapGesture { onSelect() }
     }
 }

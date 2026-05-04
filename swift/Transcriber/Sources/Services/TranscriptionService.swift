@@ -60,7 +60,12 @@ class TranscriptionService {
         body.append("Content-Disposition: form-data; name=\"file\"; filename=\"audio.wav\"\r\n".data(using: .utf8)!)
         body.append("Content-Type: audio/wav\r\n\r\n".data(using: .utf8)!)
         body.append(audioData)
-        body.append("\r\n--\(boundary)--\r\n".data(using: .utf8)!)
+        body.append("\r\n".data(using: .utf8)!)
+        appendMultipartField(name: "llm_enabled", value: appState.llmPostprocessorEnabled ? "true" : "false", boundary: boundary, body: &body)
+        appendMultipartField(name: "llm_endpoint", value: appState.llmPostprocessorEndpoint, boundary: boundary, body: &body)
+        appendMultipartField(name: "llm_model", value: appState.llmPostprocessorModel, boundary: boundary, body: &body)
+        appendMultipartField(name: "llm_prompt", value: appState.llmPostprocessorPrompt, boundary: boundary, body: &body)
+        body.append("--\(boundary)--\r\n".data(using: .utf8)!)
         request.httpBody = body
 
         URLSession.shared.dataTask(with: request) { data, response, error in
@@ -95,6 +100,13 @@ class TranscriptionService {
                 }
             }
         }.resume()
+    }
+
+    private func appendMultipartField(name: String, value: String, boundary: String, body: inout Data) {
+        body.append("--\(boundary)\r\n".data(using: .utf8)!)
+        body.append("Content-Disposition: form-data; name=\"\(name)\"\r\n\r\n".data(using: .utf8)!)
+        body.append(value.data(using: .utf8) ?? Data())
+        body.append("\r\n".data(using: .utf8)!)
     }
 
     // MARK: - Model Management

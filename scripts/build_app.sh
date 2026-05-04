@@ -80,6 +80,7 @@ echo "  Копирую серверные файлы..."
 cp "$BACKEND_DIR/server.py" "$PYTHON_DEST/"
 cp "$BACKEND_DIR/transcriber.py" "$PYTHON_DEST/"
 cp "$BACKEND_DIR/models_manager.py" "$PYTHON_DEST/"
+cp "$BACKEND_DIR/postprocessor.py" "$PYTHON_DEST/"
 cp "$BACKEND_DIR/requirements.txt" "$PYTHON_DEST/"
 
 # Исправляем путь к Python (симлинк → реальный бинарник)

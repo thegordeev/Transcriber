@@ -4,7 +4,6 @@ import Combine
 
 protocol MenuBarDelegate: AnyObject {
     func menuBarDidToggleRecording()
-    func menuBarDidSelectModel(_ modelID: String)
     func menuBarDidRequestSettings()
     func menuBarDidRequestQuit()
 }
@@ -15,15 +14,6 @@ class MenuBarManager: NSObject {
     private let appState: AppState
     private weak var delegate: MenuBarDelegate?
     private var cancellables = Set<AnyCancellable>()
-
-    private let models: [(id: String, name: String)] = [
-        ("whisper_large_v3_turbo", "Whisper large-v3-turbo (рекомендуется)"),
-        ("whisper_large_v3", "Whisper large-v3"),
-        ("v3_e2e_rnnt", "GigaAM v3 E2E RNNT"),
-        ("v3_e2e_ctc",  "GigaAM v3 E2E CTC"),
-        ("v3_rnnt",     "GigaAM v3 RNNT"),
-        ("v3_ctc",      "GigaAM v3 CTC"),
-    ]
 
     init(appState: AppState, delegate: MenuBarDelegate) {
         self.appState = appState
@@ -81,7 +71,7 @@ class MenuBarManager: NSObject {
         menu = NSMenu()
 
         // Заголовок
-        let titleItem = NSMenuItem(title: "Transcriber", action: nil, keyEquivalent: "")
+        let titleItem = NSMenuItem(title: "Transcriber v2", action: nil, keyEquivalent: "")
         titleItem.isEnabled = false
         menu.addItem(titleItem)
 
@@ -122,25 +112,6 @@ class MenuBarManager: NSObject {
 
         menu.addItem(NSMenuItem.separator())
 
-        // Подменю моделей
-        let modelMenu = NSMenu()
-        for model in models {
-            let item = NSMenuItem(
-                title: model.name,
-                action: #selector(selectModel(_:)),
-                keyEquivalent: ""
-            )
-            item.target = self
-            item.representedObject = model.id
-            item.state = appState.activeModelID == model.id ? .on : .off
-            modelMenu.addItem(item)
-        }
-        let modelItem = NSMenuItem(title: "Модель", action: nil, keyEquivalent: "")
-        modelItem.submenu = modelMenu
-        menu.addItem(modelItem)
-
-        menu.addItem(NSMenuItem.separator())
-
         // Настройки
         let settingsItem = NSMenuItem(
             title: "Настройки...",
@@ -170,16 +141,6 @@ class MenuBarManager: NSObject {
 
     @objc private func toggleRecording() {
         delegate?.menuBarDidToggleRecording()
-    }
-
-    @objc private func selectModel(_ sender: NSMenuItem) {
-        guard let modelID = sender.representedObject as? String else { return }
-        delegate?.menuBarDidSelectModel(modelID)
-        if let submenu = sender.menu {
-            for item in submenu.items {
-                item.state = (item.representedObject as? String) == modelID ? .on : .off
-            }
-        }
     }
 
     @objc private func openSettings() {

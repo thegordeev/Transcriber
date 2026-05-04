@@ -14,7 +14,8 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 import soundfile as sf
 import numpy as np
 
-from models_manager import ModelsManager, ModelVariant, ModelBackend, LoadedWhisperModel
+from models_manager import DUAL_ASR_VARIANTS, ModelsManager, ModelVariant, LoadedWhisperModel
+from postprocessor import PostprocessorSettings, TranscriptPostprocessor
 
 logger = logging.getLogger(__name__)
 
@@ -31,7 +32,11 @@ class Transcriber:
         self.models_manager = models_manager
         self._executor = ThreadPoolExecutor(max_workers=4)
 
-    def transcribe_file(self, audio_path: str) -> dict:
+    def transcribe_file(
+        self,
+        audio_path: str,
+        postprocessor_settings: Optional[PostprocessorSettings] = None,
+    ) -> dict:
         """
         Распознаёт аудиофайл. Для длинных записей автоматически
         дробит на сегменты и обрабатывает параллельно.
@@ -42,9 +47,10 @@ class Transcriber:
         start_time = time.time()
         effective_audio_path = audio_path
 
-        model = self.models_manager.get_active_model()
-        if model is None:
-            raise RuntimeError("Модель не загружена. Выберите и загрузите модель в настройках.")
+        whisper_model = self.models_manager.get_loaded_model(ModelVariant.WHISPER_LARGE_V3)
+        gigaam_model = self.models_manager.get_loaded_model(ModelVariant.V3_E2E_RNNT)
+        if whisper_model is None or gigaam_model is None:
+            raise RuntimeError("Dual-ASR модели не загружены. Перезапустите приложение.")
 
         try:
             audio_data, sr = sf.read(audio_path)
@@ -68,18 +74,33 @@ class Transcriber:
                 f"trim_start={trim_info['start_sec']:.2f}s, trim_end={trim_info['end_sec']:.2f}s"
             )
 
-            backend = self.models_manager.get_active_backend()
-
-            if backend == ModelBackend.WHISPER_MLX:
-                text = self._transcribe_whisper(effective_audio_path, model)
+            whisper_text = self._transcribe_whisper(effective_audio_path, whisper_model)
+            if sr != SAMPLE_RATE:
+                gigaam_audio_data = self._resample(audio_data, sr, SAMPLE_RATE)
+                gigaam_sr = SAMPLE_RATE
             else:
-                if sr != SAMPLE_RATE:
-                    audio_data = self._resample(audio_data, sr, SAMPLE_RATE)
-                    sr = SAMPLE_RATE
-                if audio_duration_sec <= MAX_SEGMENT_SECONDS:
-                    text = self._transcribe_short(effective_audio_path)
-                else:
-                    text = self._transcribe_long(effective_audio_path, audio_data, sr, audio_duration_sec)
+                gigaam_audio_data = audio_data
+                gigaam_sr = sr
+
+            if audio_duration_sec <= MAX_SEGMENT_SECONDS:
+                gigaam_text = self._transcribe_short(effective_audio_path, gigaam_model)
+            else:
+                gigaam_text = self._transcribe_long(
+                    effective_audio_path,
+                    gigaam_audio_data,
+                    gigaam_sr,
+                    audio_duration_sec,
+                    gigaam_model,
+                )
+
+            logger.info("GigaAM transcript: '%s...'", gigaam_text[:100])
+            logger.info("Whisper transcript: '%s...'", whisper_text[:100])
+
+            settings = postprocessor_settings or PostprocessorSettings(enabled=False)
+            text = TranscriptPostprocessor(settings).merge(
+                gigaam_text=gigaam_text,
+                whisper_text=whisper_text,
+            )
         finally:
             if effective_audio_path != audio_path:
                 try:
@@ -172,9 +193,8 @@ class Transcriber:
             "end_sec": (len(audio_data) - end_sample) / sr,
         }
 
-    def _transcribe_short(self, audio_path: str) -> str:
+    def _transcribe_short(self, audio_path: str, model) -> str:
         """Распознавание коротких аудио (до 25 сек) — один вызов модели."""
-        model = self.models_manager.get_active_model()
         try:
             result = model.transcribe(audio_path)
             if isinstance(result, list):
@@ -185,13 +205,11 @@ class Transcriber:
             raise
 
     def _transcribe_long(self, audio_path: str, audio_data: np.ndarray,
-                         sr: int, total_duration: float) -> str:
+                         sr: int, total_duration: float, model) -> str:
         """
         Распознавание длинных аудио (> 25 сек).
         Пробуем transcribe_longform, если не получится — дробим вручную.
         """
-        model = self.models_manager.get_active_model()
-
         # Сначала пробуем встроенный longform (требует pyannote)
         try:
             result = model.transcribe_longform(audio_path)
@@ -202,9 +220,9 @@ class Transcriber:
             logger.warning(f"transcribe_longform недоступен ({e}), дробим вручную.")
 
         # Fallback: дробим на сегменты и обрабатываем параллельно
-        return self._transcribe_chunked(audio_data, sr)
+        return self._transcribe_chunked(audio_data, sr, model)
 
-    def _transcribe_chunked(self, audio_data: np.ndarray, sr: int) -> str:
+    def _transcribe_chunked(self, audio_data: np.ndarray, sr: int, model) -> str:
         """Дробит аудио на сегменты по 25 сек с перекрытием и обрабатывает."""
         overlap_sec = 1  # 1 секунда перекрытия между сегментами
         segment_samples = MAX_SEGMENT_SECONDS * sr
@@ -229,7 +247,7 @@ class Transcriber:
         # Обрабатываем сегменты
         results = [None] * len(segments)
         for seg_idx, segment_data in segments:
-            text = self._transcribe_segment(segment_data, sr, seg_idx)
+            text = self._transcribe_segment(segment_data, sr, seg_idx, model)
             results[seg_idx] = text
 
         # Собираем результат, убирая дубликаты на стыках
@@ -244,10 +262,8 @@ class Transcriber:
 
         return " ".join(p for p in final_parts if p.strip())
 
-    def _transcribe_segment(self, audio_data: np.ndarray, sr: int, seg_idx: int) -> str:
+    def _transcribe_segment(self, audio_data: np.ndarray, sr: int, seg_idx: int, model) -> str:
         """Распознаёт один сегмент аудио."""
-        model = self.models_manager.get_active_model()
-
         # Сохраняем сегмент во временный файл
         with tempfile.NamedTemporaryFile(suffix=".wav", delete=False) as f:
             sf.write(f.name, audio_data, sr)
