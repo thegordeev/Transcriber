@@ -37,7 +37,7 @@ class TranscriptionService {
 
     // MARK: - Transcription
 
-    func transcribe(audioURL: URL, completion: @escaping (Result<String, Error>) -> Void) {
+    func transcribe(audioURL: URL, completion: @escaping (Result<TranscriptionResult, Error>) -> Void) {
         guard let url = URL(string: "\(baseURL)/transcribe") else {
             completion(.failure(TranscriptionError.invalidURL))
             return
@@ -87,7 +87,11 @@ class TranscriptionService {
             if httpResponse.statusCode == 200 {
                 do {
                     let result = try JSONDecoder().decode(TranscriptionResponse.self, from: data)
-                    completion(.success(result.text))
+                    completion(.success(TranscriptionResult(
+                        text: result.text,
+                        postprocessorUsed: result.postprocessor_used,
+                        postprocessorError: result.postprocessor_error
+                    )))
                 } catch {
                     completion(.failure(error))
                 }
@@ -99,6 +103,35 @@ class TranscriptionService {
                     completion(.failure(TranscriptionError.serverError("HTTP \(httpResponse.statusCode)")))
                 }
             }
+        }.resume()
+    }
+
+    func llmHealthCheck(completion: @escaping (LLMHealthResponse?) -> Void) {
+        var components = URLComponents(string: "\(baseURL)/llm/health")
+        components?.queryItems = [
+            URLQueryItem(name: "llm_endpoint", value: appState.llmPostprocessorEndpoint),
+            URLQueryItem(name: "llm_model", value: appState.llmPostprocessorModel),
+            URLQueryItem(name: "llm_prompt", value: appState.llmPostprocessorPrompt),
+        ]
+
+        guard let url = components?.url else {
+            completion(nil)
+            return
+        }
+
+        var request = URLRequest(url: url)
+        request.timeoutInterval = 35
+
+        URLSession.shared.dataTask(with: request) { data, response, error in
+            guard error == nil,
+                  let data,
+                  let httpResponse = response as? HTTPURLResponse,
+                  httpResponse.statusCode == 200,
+                  let health = try? JSONDecoder().decode(LLMHealthResponse.self, from: data) else {
+                completion(nil)
+                return
+            }
+            completion(health)
         }.resume()
     }
 
@@ -153,6 +186,21 @@ struct TranscriptionResponse: Codable {
     let text: String
     let duration_ms: Int
     let audio_duration_sec: Double
+    let postprocessor_used: Bool
+    let postprocessor_error: String?
+}
+
+struct TranscriptionResult {
+    let text: String
+    let postprocessorUsed: Bool
+    let postprocessorError: String?
+}
+
+struct LLMHealthResponse: Codable {
+    let ok: Bool
+    let endpoint: String
+    let model: String
+    let error: String?
 }
 
 struct ModelInfo: Codable, Identifiable {

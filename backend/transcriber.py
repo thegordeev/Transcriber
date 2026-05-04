@@ -97,10 +97,11 @@ class Transcriber:
             logger.info("Whisper transcript: '%s...'", whisper_text[:100])
 
             settings = postprocessor_settings or PostprocessorSettings(enabled=False)
-            text = TranscriptPostprocessor(settings).merge(
+            postprocessor_result = TranscriptPostprocessor(settings).merge(
                 gigaam_text=gigaam_text,
                 whisper_text=whisper_text,
             )
+            text = postprocessor_result.text
         finally:
             if effective_audio_path != audio_path:
                 try:
@@ -119,6 +120,8 @@ class Transcriber:
             "text": text,
             "duration_ms": elapsed_ms,
             "audio_duration_sec": round(audio_duration_sec, 1),
+            "postprocessor_used": postprocessor_result.used_llm,
+            "postprocessor_error": postprocessor_result.error,
         }
 
     def _transcribe_whisper(self, audio_path: str, model: LoadedWhisperModel) -> str:

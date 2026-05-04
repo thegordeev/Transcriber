@@ -68,6 +68,7 @@ class AppState: ObservableObject {
     @Published var llmPostprocessorPrompt: String {
         didSet { UserDefaults.standard.set(llmPostprocessorPrompt, forKey: "llmPostprocessorPrompt") }
     }
+    @Published var llmPostprocessorStatus: String = "Не проверено"
 
     // MARK: - Backend
     @Published var modelLoaded: Bool = false

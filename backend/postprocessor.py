@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import json
 import logging
+import re
 from dataclasses import dataclass
 from urllib import error, request
 
@@ -39,24 +40,53 @@ class PostprocessorSettings:
     timeout_sec: float = 60.0
 
 
+@dataclass
+class PostprocessorResult:
+    text: str
+    used_llm: bool
+    error: str | None = None
+
+
 class TranscriptPostprocessor:
     def __init__(self, settings: PostprocessorSettings):
         self.settings = settings
 
-    def merge(self, gigaam_text: str, whisper_text: str) -> str:
+    def merge(self, gigaam_text: str, whisper_text: str) -> PostprocessorResult:
         if not self.settings.enabled:
-            return self._fallback(gigaam_text, whisper_text)
+            return PostprocessorResult(
+                text=self._fallback(gigaam_text, whisper_text),
+                used_llm=False,
+                error=None,
+            )
 
         try:
             final_text = self._call_llm(gigaam_text, whisper_text)
         except Exception as exc:
             logger.warning("LLM postprocessor failed, using fallback: %s", exc)
-            return self._fallback(gigaam_text, whisper_text)
+            return PostprocessorResult(
+                text=self._fallback(gigaam_text, whisper_text),
+                used_llm=False,
+                error=str(exc),
+            )
 
-        final_text = final_text.strip()
+        final_text = self._clean_response(final_text)
         if not final_text:
-            return self._fallback(gigaam_text, whisper_text)
-        return final_text
+            return PostprocessorResult(
+                text=self._fallback(gigaam_text, whisper_text),
+                used_llm=False,
+                error="LLM вернула пустой текст",
+            )
+        return PostprocessorResult(text=final_text, used_llm=True, error=None)
+
+    def health_check(self) -> PostprocessorResult:
+        if not self.settings.enabled:
+            return PostprocessorResult(text="LLM выключена", used_llm=False, error=None)
+
+        try:
+            text = self._call_llm("тест", "test")
+        except Exception as exc:
+            return PostprocessorResult(text="", used_llm=False, error=str(exc))
+        return PostprocessorResult(text=text, used_llm=True, error=None)
 
     def _call_llm(self, gigaam_text: str, whisper_text: str) -> str:
         payload = {
@@ -95,6 +125,11 @@ class TranscriptPostprocessor:
         if not isinstance(content, str):
             raise ValueError("LLM response has no message content")
         return content
+
+    @staticmethod
+    def _clean_response(text: str) -> str:
+        text = re.sub(r"<think>.*?</think>", "", text, flags=re.IGNORECASE | re.DOTALL)
+        return text.strip()
 
     @staticmethod
     def _fallback(gigaam_text: str, whisper_text: str) -> str:

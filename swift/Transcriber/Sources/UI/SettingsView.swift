@@ -147,6 +147,18 @@ struct ProcessingSettingsTab: View {
 
             Toggle("Улучшать результат через LLM", isOn: $appState.llmPostprocessorEnabled)
 
+            HStack {
+                Text("Статус LLM:")
+                    .font(.caption)
+                    .foregroundColor(.secondary)
+                Text(appState.llmPostprocessorStatus)
+                    .font(.caption)
+                Spacer()
+                Button("Проверить") {
+                    checkLLM()
+                }
+            }
+
             VStack(alignment: .leading, spacing: 6) {
                 Text("Endpoint")
                     .font(.caption)
@@ -187,5 +199,35 @@ struct ProcessingSettingsTab: View {
             }
         }
         .padding(20)
+        .onAppear {
+            checkLLM()
+        }
+        .onChange(of: appState.llmPostprocessorEnabled) { _ in
+            checkLLM()
+        }
+        .onChange(of: appState.llmPostprocessorEndpoint) { _ in
+            checkLLM()
+        }
+        .onChange(of: appState.llmPostprocessorModel) { _ in
+            checkLLM()
+        }
+    }
+
+    private func checkLLM() {
+        guard appState.llmPostprocessorEnabled else {
+            appState.llmPostprocessorStatus = "Выключена"
+            return
+        }
+
+        appState.llmPostprocessorStatus = "Проверка..."
+        TranscriptionService(appState: appState).llmHealthCheck { health in
+            DispatchQueue.main.async {
+                guard let health else {
+                    appState.llmPostprocessorStatus = "Недоступна"
+                    return
+                }
+                appState.llmPostprocessorStatus = health.ok ? "Доступна: \(health.model)" : "Недоступна"
+            }
+        }
     }
 }

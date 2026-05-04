@@ -155,8 +155,8 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             self.transcriptionService.transcribe(audioURL: audioURL) { result in
                 DispatchQueue.main.async {
                     switch result {
-                    case .success(let rawText):
-                        let text = rawText.trimmingCharacters(in: .whitespacesAndNewlines)
+                    case .success(let transcriptionResult):
+                        let text = transcriptionResult.text.trimmingCharacters(in: .whitespacesAndNewlines)
                         NSLog("Transcriber transcription success: length=%ld", text.count)
                         guard !text.isEmpty else {
                             self.appState.recordingState = .error("Пустая транскрипция")
@@ -172,7 +172,11 @@ class AppDelegate: NSObject, NSApplicationDelegate {
                         switch copyResult {
                         case .copied:
                             self.appState.recordingState = .done
-                            self.recordingPanel.showDone("Скопировано")
+                            let message = transcriptionResult.postprocessorError == nil ? "Скопировано" : "Скопировано без LLM"
+                            self.recordingPanel.showDone(message)
+                            if let error = transcriptionResult.postprocessorError {
+                                NSLog("Transcriber LLM fallback: %@", error)
+                            }
                         case .failed(let message):
                             self.appState.recordingState = .error(message)
                             self.recordingPanel.showError(message)
@@ -247,6 +251,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
 
         // Настраиваем окружение: PYTHONPATH к site-packages внутри бандла
         var env = ProcessInfo.processInfo.environment
+        env["PYTHONDONTWRITEBYTECODE"] = "1"
         if let backendDir = backendDir {
             // Находим папку site-packages (python3.x — версия может меняться)
             let libDir = backendDir.appendingPathComponent("lib")

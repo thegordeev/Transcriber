@@ -34,6 +34,7 @@ from postprocessor import (
     DEFAULT_LLM_MODEL,
     DEFAULT_LLM_PROMPT,
     PostprocessorSettings,
+    TranscriptPostprocessor,
 )
 from transcriber import Transcriber
 
@@ -84,6 +85,15 @@ class TranscriptionResponse(BaseModel):
     text: str
     duration_ms: int
     audio_duration_sec: float
+    postprocessor_used: bool = False
+    postprocessor_error: str | None = None
+
+
+class LLMHealthResponse(BaseModel):
+    ok: bool
+    endpoint: str
+    model: str
+    error: str | None = None
 
 
 class ModelResponse(BaseModel):
@@ -164,6 +174,28 @@ async def transcribe_audio(
             os.unlink(tmp_path)
         except OSError:
             pass
+
+
+@app.get("/llm/health", response_model=LLMHealthResponse)
+async def llm_health(
+    llm_endpoint: str = DEFAULT_LLM_ENDPOINT,
+    llm_model: str = DEFAULT_LLM_MODEL,
+    llm_prompt: str = DEFAULT_LLM_PROMPT,
+):
+    settings = PostprocessorSettings(
+        enabled=True,
+        endpoint=llm_endpoint.strip() or DEFAULT_LLM_ENDPOINT,
+        model=llm_model.strip() or DEFAULT_LLM_MODEL,
+        prompt=llm_prompt.strip() or DEFAULT_LLM_PROMPT,
+        timeout_sec=30.0,
+    )
+    result = TranscriptPostprocessor(settings).health_check()
+    return LLMHealthResponse(
+        ok=result.used_llm,
+        endpoint=settings.endpoint,
+        model=settings.model,
+        error=result.error,
+    )
 
 
 @app.get("/models", response_model=list[ModelResponse])
