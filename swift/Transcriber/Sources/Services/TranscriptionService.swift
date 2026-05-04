@@ -64,6 +64,7 @@ class TranscriptionService {
         appendMultipartField(name: "llm_enabled", value: appState.llmPostprocessorEnabled ? "true" : "false", boundary: boundary, body: &body)
         appendMultipartField(name: "llm_endpoint", value: appState.llmPostprocessorEndpoint, boundary: boundary, body: &body)
         appendMultipartField(name: "llm_model", value: appState.llmPostprocessorModel, boundary: boundary, body: &body)
+        appendMultipartField(name: "llm_api_key", value: appState.llmPostprocessorAPIKey, boundary: boundary, body: &body)
         appendMultipartField(name: "llm_prompt", value: appState.llmPostprocessorPrompt, boundary: boundary, body: &body)
         body.append("--\(boundary)--\r\n".data(using: .utf8)!)
         request.httpBody = body
@@ -107,20 +108,29 @@ class TranscriptionService {
     }
 
     func llmHealthCheck(completion: @escaping (LLMHealthResponse?) -> Void) {
-        var components = URLComponents(string: "\(baseURL)/llm/health")
-        components?.queryItems = [
+        guard let url = URL(string: "\(baseURL)/llm/health") else {
+            completion(nil)
+            return
+        }
+
+        var components = URLComponents()
+        components.queryItems = [
             URLQueryItem(name: "llm_endpoint", value: appState.llmPostprocessorEndpoint),
             URLQueryItem(name: "llm_model", value: appState.llmPostprocessorModel),
+            URLQueryItem(name: "llm_api_key", value: appState.llmPostprocessorAPIKey),
             URLQueryItem(name: "llm_prompt", value: appState.llmPostprocessorPrompt),
         ]
 
-        guard let url = components?.url else {
+        guard let body = components.percentEncodedQuery?.data(using: .utf8) else {
             completion(nil)
             return
         }
 
         var request = URLRequest(url: url)
+        request.httpMethod = "POST"
+        request.setValue("application/x-www-form-urlencoded", forHTTPHeaderField: "Content-Type")
         request.timeoutInterval = 35
+        request.httpBody = body
 
         URLSession.shared.dataTask(with: request) { data, response, error in
             guard error == nil,

@@ -138,6 +138,7 @@ async def transcribe_audio(
     llm_enabled: bool = Form(False),
     llm_endpoint: str = Form(DEFAULT_LLM_ENDPOINT),
     llm_model: str = Form(DEFAULT_LLM_MODEL),
+    llm_api_key: str = Form(""),
     llm_prompt: str = Form(DEFAULT_LLM_PROMPT),
 ):
     """
@@ -161,6 +162,7 @@ async def transcribe_audio(
             enabled=llm_enabled,
             endpoint=llm_endpoint.strip() or DEFAULT_LLM_ENDPOINT,
             model=llm_model.strip() or DEFAULT_LLM_MODEL,
+            api_key=llm_api_key.strip() or os.environ.get("OPENAI_API_KEY", ""),
             prompt=llm_prompt.strip() or DEFAULT_LLM_PROMPT,
         )
         result = transcriber.transcribe_file(tmp_path, postprocessor_settings=settings)
@@ -180,12 +182,14 @@ async def transcribe_audio(
 async def llm_health(
     llm_endpoint: str = DEFAULT_LLM_ENDPOINT,
     llm_model: str = DEFAULT_LLM_MODEL,
+    llm_api_key: str = "",
     llm_prompt: str = DEFAULT_LLM_PROMPT,
 ):
     settings = PostprocessorSettings(
         enabled=True,
         endpoint=llm_endpoint.strip() or DEFAULT_LLM_ENDPOINT,
         model=llm_model.strip() or DEFAULT_LLM_MODEL,
+        api_key=llm_api_key.strip() or os.environ.get("OPENAI_API_KEY", ""),
         prompt=llm_prompt.strip() or DEFAULT_LLM_PROMPT,
         timeout_sec=30.0,
     )
@@ -195,6 +199,21 @@ async def llm_health(
         endpoint=settings.endpoint,
         model=settings.model,
         error=result.error,
+    )
+
+
+@app.post("/llm/health", response_model=LLMHealthResponse)
+async def llm_health_post(
+    llm_endpoint: str = Form(DEFAULT_LLM_ENDPOINT),
+    llm_model: str = Form(DEFAULT_LLM_MODEL),
+    llm_api_key: str = Form(""),
+    llm_prompt: str = Form(DEFAULT_LLM_PROMPT),
+):
+    return await llm_health(
+        llm_endpoint=llm_endpoint,
+        llm_model=llm_model,
+        llm_api_key=llm_api_key,
+        llm_prompt=llm_prompt,
     )
 
 

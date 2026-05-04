@@ -171,8 +171,19 @@ struct ProcessingSettingsTab: View {
                 Text("Модель")
                     .font(.caption)
                     .foregroundColor(.secondary)
-                TextField("qwen3:14b", text: $appState.llmPostprocessorModel)
+                TextField("gpt-5.4-nano", text: $appState.llmPostprocessorModel)
                     .textFieldStyle(.roundedBorder)
+            }
+
+            VStack(alignment: .leading, spacing: 6) {
+                Text("OpenAI API key")
+                    .font(.caption)
+                    .foregroundColor(.secondary)
+                SecureField("sk-...", text: $appState.llmPostprocessorAPIKey)
+                    .textFieldStyle(.roundedBorder)
+                Text("Ключ хранится в Keychain и не попадает в настройки приложения.")
+                    .font(.caption)
+                    .foregroundColor(.secondary)
             }
 
             VStack(alignment: .leading, spacing: 6) {

@@ -14,21 +14,13 @@ from urllib import error, request
 logger = logging.getLogger(__name__)
 
 
-DEFAULT_LLM_ENDPOINT = "http://127.0.0.1:11434/v1/chat/completions"
-DEFAULT_LLM_MODEL = "qwen3:14b"
-DEFAULT_LLM_PROMPT = """Ты редактор транскрипции. У тебя есть два результата распознавания одного и того же аудио.
-
-Задача:
-- собрать один финальный текст;
-- сохранить смысл сказанного;
-- исправить только очевидные ошибки распознавания речи;
-- восстановить пунктуацию и капитализацию;
-- сохранить английские слова, названия продуктов, сайтов, приложений и UI-тексты на английском;
-- не переводить английские вставки на русский;
-- не добавлять факты, которых нет в вариантах;
-- если варианты конфликтуют, предпочитай GigaAM для русского текста и Whisper для английских слов, брендов и коротких UI-фраз.
-
-Верни только финальный текст без комментариев."""
+DEFAULT_LLM_ENDPOINT = "https://api.openai.com/v1/responses"
+DEFAULT_LLM_MODEL = "gpt-5.4-nano"
+DEFAULT_LLM_PROMPT = (
+    "Слей две транскрипции одного аудио. Исправь только явные ASR-ошибки, "
+    "пунктуацию и регистр. Русский бери из GigaAM, английские слова/бренды/UI "
+    "из Whisper. Не добавляй факты. Верни только итоговый текст."
+)
 
 
 @dataclass
@@ -36,8 +28,10 @@ class PostprocessorSettings:
     enabled: bool = False
     endpoint: str = DEFAULT_LLM_ENDPOINT
     model: str = DEFAULT_LLM_MODEL
+    api_key: str = ""
     prompt: str = DEFAULT_LLM_PROMPT
     timeout_sec: float = 60.0
+    max_output_tokens: int = 220
 
 
 @dataclass
@@ -89,6 +83,44 @@ class TranscriptPostprocessor:
         return PostprocessorResult(text=text, used_llm=True, error=None)
 
     def _call_llm(self, gigaam_text: str, whisper_text: str) -> str:
+        api_key = self.settings.api_key.strip()
+        if not api_key:
+            api_key = ""
+        if not api_key and self._requires_api_key(self.settings.endpoint):
+            raise ValueError("OpenAI API key is not set")
+
+        if self._is_responses_endpoint(self.settings.endpoint):
+            return self._call_responses_api(gigaam_text, whisper_text, api_key)
+
+        return self._call_chat_completions(gigaam_text, whisper_text, api_key)
+
+    def _call_responses_api(self, gigaam_text: str, whisper_text: str, api_key: str) -> str:
+        payload = {
+            "model": self.settings.model,
+            "instructions": self.settings.prompt or DEFAULT_LLM_PROMPT,
+            "input": self._user_input(gigaam_text, whisper_text),
+            "max_output_tokens": self.settings.max_output_tokens,
+        }
+        if self.settings.model.startswith("gpt-5"):
+            payload["reasoning"] = {"effort": "none"}
+
+        response_data = self._post_json(payload, api_key)
+        output_text = response_data.get("output_text")
+        if isinstance(output_text, str):
+            return output_text
+
+        output = response_data.get("output") or []
+        parts: list[str] = []
+        for item in output:
+            for content in item.get("content") or []:
+                text = content.get("text")
+                if isinstance(text, str):
+                    parts.append(text)
+        if parts:
+            return "\n".join(parts)
+        raise ValueError("LLM response has no output text")
+
+    def _call_chat_completions(self, gigaam_text: str, whisper_text: str, api_key: str) -> str:
         payload = {
             "model": self.settings.model,
             "temperature": 0.0,
@@ -96,25 +128,12 @@ class TranscriptPostprocessor:
                 {"role": "system", "content": self.settings.prompt or DEFAULT_LLM_PROMPT},
                 {
                     "role": "user",
-                    "content": (
-                        "GigaAM:\n"
-                        f"{gigaam_text}\n\n"
-                        "Whisper:\n"
-                        f"{whisper_text}\n\n"
-                        "Финальный текст:"
-                    ),
+                    "content": self._user_input(gigaam_text, whisper_text),
                 },
             ],
+            "max_tokens": self.settings.max_output_tokens,
         }
-        data = json.dumps(payload).encode("utf-8")
-        http_request = request.Request(
-            self.settings.endpoint,
-            data=data,
-            headers={"Content-Type": "application/json"},
-            method="POST",
-        )
-        with request.urlopen(http_request, timeout=self.settings.timeout_sec) as response:
-            response_data = json.loads(response.read().decode("utf-8"))
+        response_data = self._post_json(payload, api_key)
 
         choices = response_data.get("choices") or []
         if not choices:
@@ -125,6 +144,32 @@ class TranscriptPostprocessor:
         if not isinstance(content, str):
             raise ValueError("LLM response has no message content")
         return content
+
+    def _post_json(self, payload: dict, api_key: str) -> dict:
+        data = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+        headers = {"Content-Type": "application/json"}
+        if api_key:
+            headers["Authorization"] = f"Bearer {api_key}"
+        http_request = request.Request(
+            self.settings.endpoint,
+            data=data,
+            headers=headers,
+            method="POST",
+        )
+        with request.urlopen(http_request, timeout=self.settings.timeout_sec) as response:
+            return json.loads(response.read().decode("utf-8"))
+
+    @staticmethod
+    def _user_input(gigaam_text: str, whisper_text: str) -> str:
+        return f"GigaAM:\n{gigaam_text}\n\nWhisper:\n{whisper_text}\n\nФинальный текст:"
+
+    @staticmethod
+    def _is_responses_endpoint(endpoint: str) -> bool:
+        return endpoint.rstrip("/").endswith("/responses")
+
+    @staticmethod
+    def _requires_api_key(endpoint: str) -> bool:
+        return "api.openai.com" in endpoint
 
     @staticmethod
     def _clean_response(text: str) -> str:

@@ -3,23 +3,10 @@ import Combine
 
 /// Центральное хранилище состояния приложения
 class AppState: ObservableObject {
-    static let defaultLLMEndpoint = "http://127.0.0.1:11434/v1/chat/completions"
-    static let defaultLLMModel = "qwen3:14b"
-    static let defaultLLMPrompt = """
-Ты редактор транскрипции. У тебя есть два результата распознавания одного и того же аудио.
-
-Задача:
-- собрать один финальный текст;
-- сохранить смысл сказанного;
-- исправить только очевидные ошибки распознавания речи;
-- восстановить пунктуацию и капитализацию;
-- сохранить английские слова, названия продуктов, сайтов, приложений и UI-тексты на английском;
-- не переводить английские вставки на русский;
-- не добавлять факты, которых нет в вариантах;
-- если варианты конфликтуют, предпочитай GigaAM для русского текста и Whisper для английских слов, брендов и коротких UI-фраз.
-
-Верни только финальный текст без комментариев.
-"""
+    static let defaultLLMEndpoint = "https://api.openai.com/v1/responses"
+    static let defaultLLMModel = "gpt-5.4-nano"
+    static let defaultLLMPrompt = "Слей две транскрипции одного аудио. Исправь только явные ASR-ошибки, пунктуацию и регистр. Русский бери из GigaAM, английские слова/бренды/UI из Whisper. Не добавляй факты. Верни только итоговый текст."
+    private static let llmAPIKeyAccount = "llmPostprocessorAPIKey"
 
     // MARK: - Состояние записи
     enum RecordingState {
@@ -65,6 +52,9 @@ class AppState: ObservableObject {
     @Published var llmPostprocessorModel: String {
         didSet { UserDefaults.standard.set(llmPostprocessorModel, forKey: "llmPostprocessorModel") }
     }
+    @Published var llmPostprocessorAPIKey: String {
+        didSet { KeychainService.shared.save(llmPostprocessorAPIKey, account: Self.llmAPIKeyAccount) }
+    }
     @Published var llmPostprocessorPrompt: String {
         didSet { UserDefaults.standard.set(llmPostprocessorPrompt, forKey: "llmPostprocessorPrompt") }
     }
@@ -97,6 +87,7 @@ class AppState: ObservableObject {
         self.llmPostprocessorEnabled = defaults.object(forKey: "llmPostprocessorEnabled") as? Bool ?? false
         self.llmPostprocessorEndpoint = defaults.string(forKey: "llmPostprocessorEndpoint") ?? Self.defaultLLMEndpoint
         self.llmPostprocessorModel = defaults.string(forKey: "llmPostprocessorModel") ?? Self.defaultLLMModel
+        self.llmPostprocessorAPIKey = KeychainService.shared.load(account: Self.llmAPIKeyAccount)
         self.llmPostprocessorPrompt = defaults.string(forKey: "llmPostprocessorPrompt") ?? Self.defaultLLMPrompt
     }
 }
