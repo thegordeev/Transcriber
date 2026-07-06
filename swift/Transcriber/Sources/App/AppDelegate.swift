@@ -212,13 +212,33 @@ class AppDelegate: NSObject, NSApplicationDelegate {
 
                         self.appState.lastTranscription = text
 
-                        // Токены облачного распознавания
+                        // Токены и стоимость облачного распознавания
+                        var costUSD: Double? = nil
                         if let tokens = transcriptionResult.tokensTotal {
                             self.appState.lastTranscriptionTokens = tokens
                             self.appState.totalTranscriptionTokens += tokens
+                            costUSD = OpenAITranscribePricing.cost(
+                                inputAudio: transcriptionResult.tokensInputAudio,
+                                inputText: transcriptionResult.tokensInputText,
+                                inputTotal: transcriptionResult.tokensInput,
+                                output: transcriptionResult.tokensOutput
+                            )
+                            self.appState.lastTranscriptionCostUSD = costUSD
+                            if let costUSD {
+                                self.appState.totalTranscriptionCostUSD += costUSD
+                            }
                         } else {
                             self.appState.lastTranscriptionTokens = nil
+                            self.appState.lastTranscriptionCostUSD = nil
                         }
+
+                        // История: последние 10 транскрибаций
+                        self.appState.addToHistory(
+                            text: text,
+                            asrMode: self.appState.selectedASRMode,
+                            tokensTotal: transcriptionResult.tokensTotal,
+                            costUSD: costUSD
+                        )
 
                         let copyResult = self.textInserter.copyText(text)
                         switch copyResult {

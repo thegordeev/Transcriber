@@ -81,6 +81,10 @@ class V21BackendContractTests(unittest.TestCase):
                         "input_tokens": 111,
                         "output_tokens": 22,
                         "total_tokens": 133,
+                        "input_token_details": {
+                            "audio_tokens": 100,
+                            "text_tokens": 11,
+                        },
                     },
                 }).encode("utf-8")
 
@@ -109,6 +113,8 @@ class V21BackendContractTests(unittest.TestCase):
         self.assertEqual(result["tokens_input"], 111)
         self.assertEqual(result["tokens_output"], 22)
         self.assertEqual(result["tokens_total"], 133)
+        self.assertEqual(result["tokens_input_audio"], 100)
+        self.assertEqual(result["tokens_input_text"], 11)
         self.assertEqual(captured["url"], "https://api.openai.com/v1/audio/transcriptions")
         self.assertEqual(captured["auth"], "Bearer test-key")
         self.assertIn(b'name="model"', captured["body"])
@@ -169,6 +175,19 @@ class V21SwiftContractTests(unittest.TestCase):
 
         self.assertIn("kAudioDevicePropertyDeviceUID", recorder)
         self.assertIn("selectedInputDeviceUID", app_state)
+
+    def test_swift_history_and_cost_tracking(self):
+        app_state = (ROOT / "swift/Transcriber/Sources/App/AppState.swift").read_text()
+        settings_view = (ROOT / "swift/Transcriber/Sources/UI/SettingsView.swift").read_text()
+        app_delegate = (ROOT / "swift/Transcriber/Sources/App/AppDelegate.swift").read_text()
+
+        self.assertIn("TranscriptionHistoryEntry", app_state)
+        self.assertIn("maxHistoryEntries = 10", app_state)
+        self.assertIn("addToHistory", app_state)
+        self.assertIn("OpenAITranscribePricing", app_state)
+        self.assertIn("totalTranscriptionCostUSD", app_state)
+        self.assertIn("HistoryTab", settings_view)
+        self.assertIn("addToHistory", app_delegate)
 
     def test_swift_service_sends_new_contract(self):
         service = (ROOT / "swift/Transcriber/Sources/Services/TranscriptionService.swift").read_text()

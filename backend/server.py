@@ -57,6 +57,8 @@ class TranscriptionResponse(BaseModel):
     tokens_input: int | None = None
     tokens_output: int | None = None
     tokens_total: int | None = None
+    tokens_input_audio: int | None = None
+    tokens_input_text: int | None = None
 
 
 class ModelLoadStatus(BaseModel):

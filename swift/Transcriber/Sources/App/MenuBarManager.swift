@@ -93,11 +93,12 @@ class MenuBarManager: NSObject {
         statusMenuItem.isEnabled = false
         menu.addItem(statusMenuItem)
 
-        // Счётчик токенов облачного распознавания
+        // Счётчик токенов и стоимости облачного распознавания
         if appState.selectedASRMode == "openai" {
-            var tokensLine = "Токены: \(appState.totalTranscriptionTokens) всего"
+            let totalCost = OpenAITranscribePricing.format(appState.totalTranscriptionCostUSD)
+            var tokensLine = "Токены: \(appState.totalTranscriptionTokens) всего · \(totalCost)"
             if let last = appState.lastTranscriptionTokens {
-                tokensLine = "Токены: \(last) послед. · \(appState.totalTranscriptionTokens) всего"
+                tokensLine = "Токены: \(last) послед. · \(appState.totalTranscriptionTokens) всего · \(totalCost)"
             }
             let tokensItem = NSMenuItem(title: tokensLine, action: nil, keyEquivalent: "")
             tokensItem.isEnabled = false

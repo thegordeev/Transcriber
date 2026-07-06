@@ -135,6 +135,7 @@ class Transcriber:
         elapsed_ms = int((time.time() - start_time) * 1000)
         logger.info(f"Распознавание завершено за {elapsed_ms}ms: '{text[:100]}...'")
 
+        input_details = tokens_usage.get("input_token_details") or {}
         return {
             "text": text,
             "duration_ms": elapsed_ms,
@@ -143,6 +144,10 @@ class Transcriber:
             "tokens_input": tokens_usage.get("input_tokens"),
             "tokens_output": tokens_usage.get("output_tokens"),
             "tokens_total": tokens_usage.get("total_tokens"),
+            # Аудио- и текстовые входные токены тарифицируются по-разному —
+            # клиент считает стоимость по этой детализации
+            "tokens_input_audio": input_details.get("audio_tokens"),
+            "tokens_input_text": input_details.get("text_tokens"),
         }
 
     def _transcribe_whisper(self, audio_path: str, model: LoadedWhisperModel) -> str:

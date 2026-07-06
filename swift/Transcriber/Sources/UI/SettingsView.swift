@@ -14,6 +14,10 @@ struct SettingsView: View {
             ProcessingSettingsTab()
                 .environmentObject(appState)
                 .tabItem { Label("Обработка", systemImage: "waveform") }
+
+            HistoryTab()
+                .environmentObject(appState)
+                .tabItem { Label("История", systemImage: "clock.arrow.circlepath") }
         }
         .frame(width: 580, height: 620)
         .onDisappear {
@@ -263,23 +267,29 @@ struct OpenAISection: View {
                     .foregroundColor(.secondary)
             }
 
-            // Счётчик токенов
+            // Счётчик токенов и денег
             HStack(spacing: 12) {
                 VStack(alignment: .leading, spacing: 2) {
-                    Text("Потрачено токенов").font(.caption).foregroundColor(.secondary)
+                    Text("Потрачено").font(.caption).foregroundColor(.secondary)
                     HStack(spacing: 10) {
                         if let last = appState.lastTranscriptionTokens {
-                            Text("Последняя запись: \(last)")
+                            let lastCost = appState.lastTranscriptionCostUSD.map { " (\(OpenAITranscribePricing.format($0)))" } ?? ""
+                            Text("Последняя: \(last) ток.\(lastCost)")
                                 .font(.caption)
                         }
-                        Text("Всего: \(appState.totalTranscriptionTokens)")
+                        Text("Всего: \(appState.totalTranscriptionTokens) ток. (\(OpenAITranscribePricing.format(appState.totalTranscriptionCostUSD)))")
                             .font(.caption)
                     }
+                    Text("Тариф gpt-4o-transcribe: аудио-вход $\(String(format: "%.2f", OpenAITranscribePricing.audioInputPer1M)), выход $\(String(format: "%.2f", OpenAITranscribePricing.outputPer1M)) за 1 млн токенов")
+                        .font(.caption2)
+                        .foregroundColor(.secondary)
                 }
                 Spacer()
                 Button("Сбросить счётчик") {
                     appState.totalTranscriptionTokens = 0
+                    appState.totalTranscriptionCostUSD = 0
                     appState.lastTranscriptionTokens = nil
+                    appState.lastTranscriptionCostUSD = nil
                 }
                 .font(.caption)
             }
@@ -288,6 +298,115 @@ struct OpenAISection: View {
             .cornerRadius(6)
         }
         .padding(.leading, 24)
+    }
+}
+
+// MARK: - Вкладка «История»
+
+struct HistoryTab: View {
+    @EnvironmentObject var appState: AppState
+    @State private var copiedEntryID: UUID?
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            HStack {
+                Text("Последние \(AppState.maxHistoryEntries) транскрибаций")
+                    .font(.headline)
+                Spacer()
+                if appState.totalTranscriptionCostUSD > 0 {
+                    Text("Облако всего: \(OpenAITranscribePricing.format(appState.totalTranscriptionCostUSD))")
+                        .font(.caption)
+                        .foregroundColor(.secondary)
+                }
+                Button("Очистить") {
+                    appState.history = []
+                }
+                .disabled(appState.history.isEmpty)
+            }
+            .padding(.bottom, 8)
+
+            if appState.history.isEmpty {
+                Spacer()
+                HStack {
+                    Spacer()
+                    Text("История пуста — здесь появятся распознанные записи")
+                        .foregroundColor(.secondary)
+                    Spacer()
+                }
+                Spacer()
+            } else {
+                ScrollView {
+                    VStack(spacing: 8) {
+                        ForEach(appState.history) { entry in
+                            HistoryEntryRow(entry: entry, isCopied: copiedEntryID == entry.id) {
+                                NSPasteboard.general.clearContents()
+                                NSPasteboard.general.setString(entry.text, forType: .string)
+                                copiedEntryID = entry.id
+                                DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) {
+                                    if copiedEntryID == entry.id { copiedEntryID = nil }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        .padding(20)
+    }
+}
+
+struct HistoryEntryRow: View {
+    let entry: TranscriptionHistoryEntry
+    let isCopied: Bool
+    let onCopy: () -> Void
+
+    private static let dateFormatter: DateFormatter = {
+        let f = DateFormatter()
+        f.dateFormat = "d MMM, HH:mm"
+        f.locale = Locale(identifier: "ru_RU")
+        return f
+    }()
+
+    private var modeLabel: String {
+        switch entry.asrMode {
+        case "whisper": return "Whisper"
+        case "gigaam": return "GigaAM"
+        case "openai": return "GPT-4o"
+        default: return entry.asrMode
+        }
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            HStack(spacing: 8) {
+                Text(Self.dateFormatter.string(from: entry.date))
+                    .font(.caption)
+                    .foregroundColor(.secondary)
+                Text(modeLabel)
+                    .font(.caption2)
+                    .padding(.horizontal, 6)
+                    .padding(.vertical, 1)
+                    .background(Color.accentColor.opacity(0.12))
+                    .foregroundColor(.accentColor)
+                    .clipShape(Capsule())
+                if let tokens = entry.tokensTotal {
+                    let cost = entry.costUSD.map { " · \(OpenAITranscribePricing.format($0))" } ?? ""
+                    Text("\(tokens) ток.\(cost)")
+                        .font(.caption2)
+                        .foregroundColor(.secondary)
+                }
+                Spacer()
+                Button(isCopied ? "Скопировано ✓" : "Копировать") { onCopy() }
+                    .font(.caption)
+            }
+            Text(entry.text)
+                .font(.system(size: 12))
+                .textSelection(.enabled)
+                .frame(maxWidth: .infinity, alignment: .leading)
+        }
+        .padding(10)
+        .background(Color.gray.opacity(0.08))
+        .cornerRadius(8)
     }
 }
 

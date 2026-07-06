@@ -1,7 +1,7 @@
 # Transcriber — карта проекта
 
 Меню-бар приложение macOS для диктовки: ⌘+⌥+R записывает речь, распознаёт и кладёт
-текст в буфер обмена. Текущая версия: **v2.1** (см. `docs/CHANGELOG.md`).
+текст в буфер обмена. Текущая версия: **v2.2** (см. `docs/CHANGELOG.md`).
 
 ## Архитектура
 
@@ -16,7 +16,10 @@ FastAPI-бэкенд (распознавание) как subprocess на `127.0.
 - `App/AppState.swift` — ObservableObject со всеми настройками (UserDefaults +
   Keychain). Режим ASR: `whisper | gigaam | openai`. Ключ OpenAI хранится в
   Keychain под старым именем аккаунта `llmPostprocessorAPIKey` (не переименовывать —
-  потеряется сохранённый ключ). Счётчик токенов: `totalTranscriptionTokens`.
+  потеряется сохранённый ключ). Счётчики: `totalTranscriptionTokens`,
+  `totalTranscriptionCostUSD`. История последних 10 транскрибаций:
+  `history` (`TranscriptionHistoryEntry`, JSON в UserDefaults). Тарифы облака —
+  `OpenAITranscribePricing` (при смене цен OpenAI править тут).
 - `App/MenuBarManager.swift` — иконка, меню, статус («Готов» / «Загрузка модели… N%»).
 - `Services/AudioRecorder.swift` — запись WAV 16kHz mono вручную (обход краша
   AVAudioFile на macOS 26). Микрофоны идентифицируются по стабильному UID
@@ -27,8 +30,9 @@ FastAPI-бэкенд (распознавание) как subprocess на `127.0.
 - `UI/RecordingPanelController.swift` — плавающий пилл (запись/обработка/готово/
   ошибка/отменено). Кнопка ✕ = отмена без распознавания.
 - `UI/SettingsView.swift` — вкладки «Основные» (автозапуск, хоткей, микрофон,
-  длительность) и «Обработка» (ASR-режим с бейджами загрузки моделей, API key +
-  счётчик токенов для облака, слова-паразиты).
+  длительность), «Обработка» (ASR-режим с бейджами загрузки моделей, API key +
+  токены/стоимость для облака, слова-паразиты) и «История» (последние 10
+  транскрибаций с копированием).
 
 ### Python (`backend/`)
 

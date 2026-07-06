@@ -117,7 +117,11 @@ class TranscriptionService {
                     let result = try JSONDecoder().decode(TranscriptionResponse.self, from: data)
                     completion(.success(TranscriptionResult(
                         text: result.text,
-                        tokensTotal: result.tokens_total
+                        tokensInput: result.tokens_input,
+                        tokensOutput: result.tokens_output,
+                        tokensTotal: result.tokens_total,
+                        tokensInputAudio: result.tokens_input_audio,
+                        tokensInputText: result.tokens_input_text
                     )))
                 } catch {
                     completion(.failure(error))
@@ -188,11 +192,17 @@ struct TranscriptionResponse: Codable {
     let tokens_input: Int?
     let tokens_output: Int?
     let tokens_total: Int?
+    let tokens_input_audio: Int?
+    let tokens_input_text: Int?
 }
 
 struct TranscriptionResult {
     let text: String
+    let tokensInput: Int?
+    let tokensOutput: Int?
     let tokensTotal: Int?
+    let tokensInputAudio: Int?
+    let tokensInputText: Int?
 }
 
 struct BackendModelInfo: Codable, Identifiable {

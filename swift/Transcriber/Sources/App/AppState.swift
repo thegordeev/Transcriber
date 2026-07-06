@@ -11,6 +11,41 @@ struct ModelLoadStatus: Codable, Identifiable, Equatable {
     let estimated_sec: Double?
 }
 
+/// Запись в истории транскрибаций
+struct TranscriptionHistoryEntry: Codable, Identifiable, Equatable {
+    let id: UUID
+    let date: Date
+    let text: String
+    let asrMode: String
+    let tokensTotal: Int?
+    let costUSD: Double?
+}
+
+/// Тарифы OpenAI gpt-4o-transcribe, USD за 1 млн токенов (июль 2026)
+enum OpenAITranscribePricing {
+    static let audioInputPer1M = 6.0
+    static let textInputPer1M = 2.5
+    static let outputPer1M = 10.0
+
+    static func cost(inputAudio: Int?, inputText: Int?, inputTotal: Int?, output: Int?) -> Double? {
+        guard inputTotal != nil || output != nil else { return nil }
+        var usd = 0.0
+        if let audio = inputAudio, let text = inputText {
+            usd += Double(audio) * audioInputPer1M / 1_000_000
+            usd += Double(text) * textInputPer1M / 1_000_000
+        } else if let input = inputTotal {
+            // Нет детализации — считаем весь вход по аудио-тарифу (верхняя оценка)
+            usd += Double(input) * audioInputPer1M / 1_000_000
+        }
+        usd += Double(output ?? 0) * outputPer1M / 1_000_000
+        return usd
+    }
+
+    static func format(_ usd: Double) -> String {
+        usd < 0.01 ? String(format: "$%.4f", usd) : String(format: "$%.2f", usd)
+    }
+}
+
 /// Центральное хранилище состояния приложения
 class AppState: ObservableObject {
     static let defaultFillerWords = "э-э, эм, ну, вот, значит, как бы, короче, типа, вообще-то, собственно, допустим, получается, понимаешь, слушай, ага, угу, ладно, хорошо, в общем, то есть"
@@ -65,10 +100,36 @@ class AppState: ObservableObject {
         didSet { KeychainService.shared.save(openAIAPIKey, account: Self.openAIAPIKeyAccount) }
     }
 
-    // MARK: - Подсчёт токенов облачного распознавания
+    // MARK: - Подсчёт токенов и стоимости облачного распознавания
     @Published var lastTranscriptionTokens: Int? = nil
+    @Published var lastTranscriptionCostUSD: Double? = nil
     @Published var totalTranscriptionTokens: Int {
         didSet { UserDefaults.standard.set(totalTranscriptionTokens, forKey: "totalTranscriptionTokens") }
+    }
+    @Published var totalTranscriptionCostUSD: Double {
+        didSet { UserDefaults.standard.set(totalTranscriptionCostUSD, forKey: "totalTranscriptionCostUSD") }
+    }
+
+    // MARK: - История транскрибаций (последние 10)
+    static let maxHistoryEntries = 10
+    @Published var history: [TranscriptionHistoryEntry] {
+        didSet {
+            if let data = try? JSONEncoder().encode(history) {
+                UserDefaults.standard.set(data, forKey: "transcriptionHistory")
+            }
+        }
+    }
+
+    /// Добавляет запись в историю, старые сверх лимита удаляются
+    func addToHistory(text: String, asrMode: String, tokensTotal: Int?, costUSD: Double?) {
+        let entry = TranscriptionHistoryEntry(
+            id: UUID(), date: Date(), text: text, asrMode: asrMode,
+            tokensTotal: tokensTotal, costUSD: costUSD
+        )
+        history.insert(entry, at: 0)
+        if history.count > Self.maxHistoryEntries {
+            history.removeLast(history.count - Self.maxHistoryEntries)
+        }
     }
 
     // MARK: - Локальная очистка
@@ -135,6 +196,14 @@ class AppState: ObservableObject {
 
         self.openAIAPIKey = KeychainService.shared.load(account: Self.openAIAPIKeyAccount)
         self.totalTranscriptionTokens = defaults.object(forKey: "totalTranscriptionTokens") as? Int ?? 0
+        self.totalTranscriptionCostUSD = defaults.object(forKey: "totalTranscriptionCostUSD") as? Double ?? 0
+
+        if let data = defaults.data(forKey: "transcriptionHistory"),
+           let saved = try? JSONDecoder().decode([TranscriptionHistoryEntry].self, from: data) {
+            self.history = saved
+        } else {
+            self.history = []
+        }
     }
 
     /// Явное сохранение всех настроек (вызывается при закрытии окна настроек)
