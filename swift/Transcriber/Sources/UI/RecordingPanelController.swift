@@ -17,6 +17,7 @@ class RecordingPanelController: ObservableObject {
         case processing
         case done(String)
         case error(String)
+        case cancelled
     }
 
     init(appState: AppState, onStop: @escaping () -> Void) {
@@ -58,6 +59,14 @@ class RecordingPanelController: ObservableObject {
     func showError(_ message: String) {
         panelState = .error(message)
         DispatchQueue.main.asyncAfter(deadline: .now() + 3.0) { [weak self] in
+            self?.hide()
+        }
+    }
+
+    /// Запись отменена — аудио выброшено, никуда не отправлено
+    func showCancelled() {
+        panelState = .cancelled
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.0) { [weak self] in
             self?.hide()
         }
     }
@@ -157,6 +166,8 @@ struct RecordingPanelView: View {
             textPill(bg: accentPurple, text: msg, indicator: AnyView(checkCircle))
         case .error(let msg):
             textPill(bg: errorOrange, text: msg, indicator: AnyView(errorCircle))
+        case .cancelled:
+            textPill(bg: processingGray, text: "Отменено", indicator: AnyView(cancelCircle))
         }
     }
 
@@ -174,7 +185,8 @@ struct RecordingPanelView: View {
             TalkingMeter(level: appState.audioLevel)
                 .frame(height: 16)
 
-            // Stop button (Figma: 20×20, left:92 → right:4)
+            // Кнопка отмены (Figma: 20×20, left:92 → right:4):
+            // запись выбрасывается, ничего не отправляется на распознавание
             Button(action: onStop) {
                 ZStack {
                     Circle()
@@ -183,12 +195,13 @@ struct RecordingPanelView: View {
                             startPoint: .top, endPoint: .bottom
                         ))
                         .frame(width: 20, height: 20)
-                    RoundedRectangle(cornerRadius: 2)
-                        .fill(Color.white)
-                        .frame(width: 6, height: 6)
+                    Image(systemName: "xmark")
+                        .font(.system(size: 8, weight: .bold))
+                        .foregroundColor(.white)
                 }
             }
             .buttonStyle(.plain)
+            .help("Отменить запись (без распознавания)")
         }
         .padding(.leading, 8)
         .padding(.trailing, 4)
@@ -237,6 +250,17 @@ struct RecordingPanelView: View {
                     Circle().fill(Color.white).frame(width: 3, height: 3)
                 }
             }
+        }
+    }
+
+    private var cancelCircle: some View {
+        ZStack {
+            Circle()
+                .fill(Color(red: 0.45, green: 0.45, blue: 0.47))
+                .frame(width: 20, height: 20)
+            Image(systemName: "xmark")
+                .font(.system(size: 9, weight: .bold))
+                .foregroundColor(.white)
         }
     }
 

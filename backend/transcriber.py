@@ -1,6 +1,7 @@
 """
 Transcriber — ядро распознавания речи.
-Обрабатывает аудиофайлы через GigaAM-v3, включая длинные записи (до 20 минут).
+Режимы: Whisper MLX (локально), GigaAM-v3 (локально), GPT-4o Transcribe (облако OpenAI).
+Обрабатывает аудиофайлы, включая длинные записи (до 20 минут).
 """
 
 import os
@@ -11,14 +12,13 @@ import time
 import uuid
 from pathlib import Path
 from typing import Optional
-from concurrent.futures import ThreadPoolExecutor, as_completed
 from urllib import request
 
 import soundfile as sf
 import numpy as np
 
-from models_manager import DUAL_ASR_VARIANTS, ModelsManager, ModelVariant, LoadedWhisperModel
-from postprocessor import PostprocessorSettings, TranscriptPostprocessor
+from models_manager import ModelsManager, ModelVariant, LoadedWhisperModel
+from postprocessor import CleanupSettings, TranscriptCleaner
 
 logger = logging.getLogger(__name__)
 
@@ -32,41 +32,44 @@ OPENAI_MAX_UPLOAD_BYTES = 24 * 1024 * 1024
 
 
 class Transcriber:
-    """Сервис распознавания речи на базе GigaAM-v3."""
+    """Сервис распознавания речи."""
 
     def __init__(self, models_manager: ModelsManager):
         self.models_manager = models_manager
-        self._executor = ThreadPoolExecutor(max_workers=4)
 
     def transcribe_file(
         self,
         audio_path: str,
-        postprocessor_settings: Optional[PostprocessorSettings] = None,
-        asr_mode: str = "dual",
+        asr_mode: str = "whisper",
+        openai_api_key: str = "",
+        cleanup_settings: Optional[CleanupSettings] = None,
     ) -> dict:
         """
         Распознаёт аудиофайл. Для длинных записей автоматически
-        дробит на сегменты и обрабатывает параллельно.
+        дробит на сегменты.
 
         Returns:
-            {"text": str, "duration_ms": int, "audio_duration_sec": float}
+            {"text", "duration_ms", "audio_duration_sec", "asr_mode",
+             "tokens_input", "tokens_output", "tokens_total"}
         """
         start_time = time.time()
         effective_audio_path = audio_path
-        settings = postprocessor_settings or PostprocessorSettings(enabled=False)
+        cleanup = cleanup_settings or CleanupSettings(enabled=False)
 
         whisper_model = None
         gigaam_model = None
-        if asr_mode in ("dual", "whisper", "gigaam"):
+        if asr_mode == "whisper":
             whisper_model = self.models_manager.get_loaded_model(ModelVariant.WHISPER_LARGE_V3)
+            if whisper_model is None:
+                raise RuntimeError("Whisper модель не загружена. Подождите окончания загрузки.")
+        elif asr_mode == "gigaam":
             gigaam_model = self.models_manager.get_loaded_model(ModelVariant.V3_E2E_RNNT)
-        if asr_mode in ("dual", "whisper") and whisper_model is None:
-            raise RuntimeError("Whisper модель не загружена. Перезапустите приложение.")
-        if asr_mode in ("dual", "gigaam") and gigaam_model is None:
-            raise RuntimeError("GigaAM модель не загружена. Перезапустите приложение.")
-        if asr_mode not in ("dual", "whisper", "gigaam", "openai"):
+            if gigaam_model is None:
+                raise RuntimeError("GigaAM модель не загружена. Подождите окончания загрузки.")
+        elif asr_mode != "openai":
             raise ValueError(f"Неизвестный режим ASR: {asr_mode}")
 
+        tokens_usage: dict = {}
         try:
             audio_data, sr = sf.read(audio_path)
             if len(audio_data.shape) > 1:
@@ -90,38 +93,14 @@ class Transcriber:
             )
 
             if asr_mode == "openai":
-                openai_text = self._transcribe_openai(effective_audio_path, audio_data, sr, settings)
-                logger.info("OpenAI GPT-4o Transcribe transcript: '%s...'", openai_text[:100])
-                gigaam_text = openai_text
-                whisper_text = ""
-            elif asr_mode in ("dual", "whisper"):
-                whisper_text = self._transcribe_whisper(effective_audio_path, whisper_model)
-                logger.info("Whisper transcript: '%s...'", whisper_text[:100])
-
-                # GigaAM транскрипция (если нужна)
-                if asr_mode == "dual":
-                    if sr != SAMPLE_RATE:
-                        gigaam_audio_data = self._resample(audio_data, sr, SAMPLE_RATE)
-                        gigaam_sr = SAMPLE_RATE
-                    else:
-                        gigaam_audio_data = audio_data
-                        gigaam_sr = sr
-
-                    if audio_duration_sec <= MAX_SEGMENT_SECONDS:
-                        gigaam_text = self._transcribe_short(effective_audio_path, gigaam_model)
-                    else:
-                        gigaam_text = self._transcribe_long(
-                            effective_audio_path,
-                            gigaam_audio_data,
-                            gigaam_sr,
-                            audio_duration_sec,
-                            gigaam_model,
-                        )
-                    logger.info("GigaAM transcript: '%s...'", gigaam_text[:100])
-                else:
-                    gigaam_text = ""
-            elif asr_mode == "gigaam":
-                whisper_text = ""
+                text, tokens_usage = self._transcribe_openai(
+                    effective_audio_path, audio_data, sr, openai_api_key
+                )
+                logger.info("OpenAI GPT-4o Transcribe transcript: '%s...'", text[:100])
+            elif asr_mode == "whisper":
+                text = self._transcribe_whisper(effective_audio_path, whisper_model)
+                logger.info("Whisper transcript: '%s...'", text[:100])
+            else:  # gigaam
                 if sr != SAMPLE_RATE:
                     gigaam_audio_data = self._resample(audio_data, sr, SAMPLE_RATE)
                     gigaam_sr = SAMPLE_RATE
@@ -130,27 +109,18 @@ class Transcriber:
                     gigaam_sr = sr
 
                 if audio_duration_sec <= MAX_SEGMENT_SECONDS:
-                    gigaam_text = self._transcribe_short(effective_audio_path, gigaam_model)
+                    text = self._transcribe_short(effective_audio_path, gigaam_model)
                 else:
-                    gigaam_text = self._transcribe_long(
+                    text = self._transcribe_long(
                         effective_audio_path,
                         gigaam_audio_data,
                         gigaam_sr,
                         audio_duration_sec,
                         gigaam_model,
                     )
-                logger.info("GigaAM transcript: '%s...'", gigaam_text[:100])
-            else:
-                whisper_text = ""
-                gigaam_text = ""
+                logger.info("GigaAM transcript: '%s...'", text[:100])
 
-            logger.info("ASR mode: %s", asr_mode)
-
-            postprocessor_result = TranscriptPostprocessor(settings).merge(
-                gigaam_text=gigaam_text,
-                whisper_text=whisper_text,
-            )
-            text = postprocessor_result.text
+            text = TranscriptCleaner(cleanup).clean(text)
         finally:
             if effective_audio_path != audio_path:
                 try:
@@ -169,9 +139,10 @@ class Transcriber:
             "text": text,
             "duration_ms": elapsed_ms,
             "audio_duration_sec": round(audio_duration_sec, 1),
-            "postprocessor_used": postprocessor_result.used_llm,
-            "postprocessor_error": postprocessor_result.error,
             "asr_mode": asr_mode,
+            "tokens_input": tokens_usage.get("input_tokens"),
+            "tokens_output": tokens_usage.get("output_tokens"),
+            "tokens_total": tokens_usage.get("total_tokens"),
         }
 
     def _transcribe_whisper(self, audio_path: str, model: LoadedWhisperModel) -> str:
@@ -201,9 +172,9 @@ class Transcriber:
         audio_path: str,
         audio_data: np.ndarray,
         sr: int,
-        settings: PostprocessorSettings,
-    ) -> str:
-        api_key = settings.api_key.strip() or os.environ.get("OPENAI_API_KEY", "").strip()
+        api_key: str,
+    ) -> tuple[str, dict]:
+        api_key = api_key.strip()
         if not api_key:
             raise RuntimeError("OpenAI API key is required for GPT-4o Transcribe.")
 
@@ -220,7 +191,13 @@ class Transcriber:
             text = response_data.get("text")
             if not isinstance(text, str):
                 raise ValueError("OpenAI transcription response has no text")
-            return text.strip()
+            usage = response_data.get("usage") or {}
+            if usage:
+                logger.info(
+                    "OpenAI tokens: input=%s output=%s total=%s",
+                    usage.get("input_tokens"), usage.get("output_tokens"), usage.get("total_tokens"),
+                )
+            return text.strip(), usage
         finally:
             if temp_upload_path:
                 try:
@@ -357,7 +334,7 @@ class Transcriber:
         except Exception as e:
             logger.warning(f"transcribe_longform недоступен ({e}), дробим вручную.")
 
-        # Fallback: дробим на сегменты и обрабатываем параллельно
+        # Fallback: дробим на сегменты
         return self._transcribe_chunked(audio_data, sr, model)
 
     def _transcribe_chunked(self, audio_data: np.ndarray, sr: int, model) -> str:

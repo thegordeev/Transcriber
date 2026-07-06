@@ -1,6 +1,10 @@
 """
 FastAPI-сервер для Transcriber.
 Запускается как subprocess из Swift-приложения, слушает на localhost.
+
+v2.1: сервер стартует мгновенно и не грузит модели сам — Swift-приложение
+вызывает POST /models/prepare с выбранным режимом ASR, а прогресс загрузки
+виден через GET /health.
 """
 
 import os
@@ -9,8 +13,6 @@ import logging
 import tempfile
 import shutil
 from pathlib import Path
-from contextlib import asynccontextmanager
-
 
 def _ensure_tool_path():
     extra_paths = ["/opt/homebrew/bin", "/usr/local/bin", "/opt/local/bin"]
@@ -25,17 +27,10 @@ def _ensure_tool_path():
 _ensure_tool_path()
 
 from fastapi import FastAPI, UploadFile, File, Form, HTTPException
-from fastapi.responses import JSONResponse
 from pydantic import BaseModel
 
-from models_manager import DUAL_ASR_VARIANTS, ModelsManager, ModelVariant, MODEL_REGISTRY
-from postprocessor import (
-    DEFAULT_LLM_ENDPOINT,
-    DEFAULT_LLM_MODEL,
-    DEFAULT_LLM_PROMPT,
-    PostprocessorSettings,
-    TranscriptPostprocessor,
-)
+from models_manager import ASR_MODE_VARIANTS, ModelsManager, ModelVariant, MODEL_REGISTRY
+from postprocessor import CleanupSettings, TranscriptCleaner
 from transcriber import Transcriber
 
 logging.basicConfig(
@@ -49,21 +44,7 @@ transcriber = Transcriber(models_manager)
 
 DEFAULT_PORT = 19876
 
-
-@asynccontextmanager
-async def lifespan(app: FastAPI):
-    logger.info("Transcriber backend запускается...")
-    try:
-        models_manager.load_dual_asr_models()
-        logger.info("Dual-ASR модели готовы: %s", [v.value for v in DUAL_ASR_VARIANTS])
-    except Exception as e:
-        logger.warning(f"Не удалось загрузить dual-ASR модели при старте: {e}")
-    yield
-    logger.info("Завершение работы backend...")
-    models_manager.unload_model()
-
-
-app = FastAPI(title="Transcriber Backend", version="1.1.0", lifespan=lifespan)
+app = FastAPI(title="Transcriber Backend", version="2.1.0")
 
 
 # === Pydantic модели ===
@@ -72,22 +53,26 @@ class TranscriptionResponse(BaseModel):
     text: str
     duration_ms: int
     audio_duration_sec: float
-    postprocessor_used: bool = False
-    postprocessor_error: str | None = None
-    asr_mode: str = "dual"
+    asr_mode: str = "whisper"
+    tokens_input: int | None = None
+    tokens_output: int | None = None
+    tokens_total: int | None = None
 
 
-class LLMHealthResponse(BaseModel):
-    ok: bool
-    endpoint: str
-    model: str
-    error: str | None = None
+class ModelLoadStatus(BaseModel):
+    id: str
+    name: str
+    state: str  # not_loaded | downloading | loading | loaded | error
+    progress: float
+    message: str = ""
+    estimated_sec: float | None = None
 
 
-class LLMProcessResponse(BaseModel):
-    text: str
-    used_llm: bool
-    error: str | None = None
+class StatusResponse(BaseModel):
+    status: str
+    model_loaded: bool
+    preparing_mode: str | None = None
+    models: list[ModelLoadStatus] = []
 
 
 class ModelResponse(BaseModel):
@@ -101,49 +86,49 @@ class ModelResponse(BaseModel):
     is_active: bool
 
 
-class StatusResponse(BaseModel):
-    status: str
-    active_model: str | None
-    model_loaded: bool
-    loaded_models: list[str] = []
-
-
-class ErrorResponse(BaseModel):
-    error: str
-    detail: str
-
-
 # === Endpoints ===
 
 @app.get("/health")
 async def health():
+    status = models_manager.get_status()
     return StatusResponse(
         status="ok",
-        active_model="dual_asr_v2",
-        model_loaded=models_manager.are_dual_asr_models_loaded(),
-        loaded_models=[v.value for v in DUAL_ASR_VARIANTS if models_manager.get_loaded_model(v) is not None],
+        model_loaded=status["mode_ready"],
+        preparing_mode=status["preparing_mode"],
+        models=[ModelLoadStatus(**m) for m in status["models"]],
+    )
+
+
+@app.post("/models/prepare")
+async def prepare_models(asr_mode: str = Form(...)):
+    """Запускает фоновую загрузку моделей для режима ASR. Возвращает статус сразу."""
+    if asr_mode not in ASR_MODE_VARIANTS:
+        raise HTTPException(status_code=400, detail=f"Неизвестный режим ASR: {asr_mode}")
+    status = models_manager.prepare_for_mode(asr_mode)
+    return StatusResponse(
+        status="ok",
+        model_loaded=status["mode_ready"],
+        preparing_mode=status["preparing_mode"],
+        models=[ModelLoadStatus(**m) for m in status["models"]],
     )
 
 
 @app.post("/transcribe", response_model=TranscriptionResponse)
 async def transcribe_audio(
     file: UploadFile = File(...),
-    llm_enabled: bool = Form(False),
-    llm_endpoint: str = Form(DEFAULT_LLM_ENDPOINT),
-    llm_model: str = Form(DEFAULT_LLM_MODEL),
-    llm_api_key: str = Form(""),
-    llm_prompt: str = Form(""),
-    llm_max_output_tokens: int = Form(1024),
+    asr_mode: str = Form("whisper"),
+    openai_api_key: str = Form(""),
     local_cleanup_enabled: bool = Form(False),
     local_filler_words: str = Form(""),
-    asr_mode: str = Form("dual"),
 ):
     """
     Принимает аудиофайл (WAV), возвращает распознанный текст.
-    asr_mode: "dual" | "whisper" | "gigaam" | "openai"
+    asr_mode: "whisper" | "gigaam" | "openai"
     """
-    if asr_mode != "openai" and not models_manager.are_dual_asr_models_loaded():
-        raise HTTPException(status_code=503, detail="Dual-ASR модели не загружены.")
+    if asr_mode not in ASR_MODE_VARIANTS:
+        raise HTTPException(status_code=400, detail=f"Неизвестный режим ASR: {asr_mode}")
+    if not models_manager.is_mode_ready(asr_mode):
+        raise HTTPException(status_code=503, detail="Модель ещё не загружена.")
 
     suffix = Path(file.filename).suffix if file.filename else ".wav"
     with tempfile.NamedTemporaryFile(suffix=suffix, delete=False) as tmp:
@@ -152,22 +137,15 @@ async def transcribe_audio(
 
     try:
         filler_words_list = [w.strip() for w in local_filler_words.split(",") if w.strip()]
-
-        settings = PostprocessorSettings(
-            enabled=llm_enabled,
-            endpoint=llm_endpoint.strip() or DEFAULT_LLM_ENDPOINT,
-            model=llm_model.strip() or DEFAULT_LLM_MODEL,
-            api_key=llm_api_key.strip() or os.environ.get("OPENAI_API_KEY", ""),
-            prompt=llm_prompt,  # передаём как есть, postprocessor разберётся с дефолтом
-            max_output_tokens=llm_max_output_tokens,
-            local_cleanup_enabled=local_cleanup_enabled,
+        cleanup = CleanupSettings(
+            enabled=local_cleanup_enabled,
             filler_words=filler_words_list,
         )
-
         result = transcriber.transcribe_file(
             tmp_path,
-            postprocessor_settings=settings,
             asr_mode=asr_mode,
+            openai_api_key=openai_api_key.strip() or os.environ.get("OPENAI_API_KEY", ""),
+            cleanup_settings=cleanup,
         )
         return TranscriptionResponse(**result)
     except Exception as e:
@@ -178,78 +156,6 @@ async def transcribe_audio(
             os.unlink(tmp_path)
         except OSError:
             pass
-
-
-@app.get("/llm/health", response_model=LLMHealthResponse)
-async def llm_health(
-    llm_endpoint: str = DEFAULT_LLM_ENDPOINT,
-    llm_model: str = DEFAULT_LLM_MODEL,
-    llm_api_key: str = "",
-    llm_prompt: str = "",
-    llm_max_output_tokens: int = 256,
-):
-    settings = PostprocessorSettings(
-        enabled=True,
-        endpoint=llm_endpoint.strip() or DEFAULT_LLM_ENDPOINT,
-        model=llm_model.strip() or DEFAULT_LLM_MODEL,
-        api_key=llm_api_key.strip() or os.environ.get("OPENAI_API_KEY", ""),
-        prompt=llm_prompt,
-        timeout_sec=30.0,
-        max_output_tokens=llm_max_output_tokens,
-    )
-    result = TranscriptPostprocessor(settings).health_check()
-    return LLMHealthResponse(
-        ok=result.used_llm,
-        endpoint=settings.endpoint,
-        model=settings.model,
-        error=result.error,
-    )
-
-
-@app.post("/llm/health", response_model=LLMHealthResponse)
-async def llm_health_post(
-    llm_endpoint: str = Form(DEFAULT_LLM_ENDPOINT),
-    llm_model: str = Form(DEFAULT_LLM_MODEL),
-    llm_api_key: str = Form(""),
-    llm_prompt: str = Form(""),
-    llm_max_output_tokens: int = Form(256),
-):
-    return await llm_health(
-        llm_endpoint=llm_endpoint,
-        llm_model=llm_model,
-        llm_api_key=llm_api_key,
-        llm_prompt=llm_prompt,
-        llm_max_output_tokens=llm_max_output_tokens,
-    )
-
-
-@app.post("/llm/process", response_model=LLMProcessResponse)
-async def llm_process(
-    gigaam_text: str = Form(""),
-    whisper_text: str = Form(""),
-    llm_enabled: bool = Form(True),
-    llm_endpoint: str = Form(DEFAULT_LLM_ENDPOINT),
-    llm_model: str = Form(DEFAULT_LLM_MODEL),
-    llm_api_key: str = Form(""),
-    llm_prompt: str = Form(""),
-    llm_max_output_tokens: int = Form(1024),
-    local_cleanup_enabled: bool = Form(False),
-    local_filler_words: str = Form(""),
-):
-    """Тестирует промпт на произвольном тексте без записи аудио."""
-    filler_words_list = [w.strip() for w in local_filler_words.split(",") if w.strip()]
-    settings = PostprocessorSettings(
-        enabled=llm_enabled,
-        endpoint=llm_endpoint.strip() or DEFAULT_LLM_ENDPOINT,
-        model=llm_model.strip() or DEFAULT_LLM_MODEL,
-        api_key=llm_api_key.strip() or os.environ.get("OPENAI_API_KEY", ""),
-        prompt=llm_prompt,
-        max_output_tokens=llm_max_output_tokens,
-        local_cleanup_enabled=local_cleanup_enabled,
-        filler_words=filler_words_list,
-    )
-    result = TranscriptPostprocessor(settings).process_text(gigaam_text, whisper_text)
-    return LLMProcessResponse(text=result.text, used_llm=result.used_llm, error=result.error)
 
 
 @app.get("/models", response_model=list[ModelResponse])

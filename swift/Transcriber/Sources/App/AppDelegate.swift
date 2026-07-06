@@ -2,6 +2,7 @@ import Cocoa
 import SwiftUI
 import ServiceManagement
 import AVFoundation
+import Combine
 
 extension Notification.Name {
     static let launchAtLoginChanged = Notification.Name("launchAtLoginChanged")
@@ -18,9 +19,11 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     private var transcriptionService: TranscriptionService!
     private var textInserter: TextInserter!
     private var recordingPanel: RecordingPanelController!
+    private var cancellables = Set<AnyCancellable>()
 
     // Python backend process
     private var backendProcess: Process?
+    private var healthPollingActive = false
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         // Инициализируем сервисы
@@ -29,12 +32,12 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         textInserter = TextInserter()
         hotkeyManager = HotkeyManager(
             appState: appState,
-            onToggleRecording: { [weak self] in self?.toggleRecording() },
-            onEscape: { [weak self] in self?.stopRecordingIfRecording() }
+            onToggleRecording: { [weak self] in self?.toggleRecording() }
         )
         menuBarManager = MenuBarManager(appState: appState, delegate: self)
+        // Кнопка Stop в панели = отмена: запись выбрасывается, ничего не отправляется
         recordingPanel = RecordingPanelController(appState: appState, onStop: { [weak self] in
-            self?.stopRecording()
+            self?.cancelRecording()
         })
 
         // Запускаем Python-бэкенд
@@ -51,6 +54,16 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         ) { [weak self] _ in
             self?.updateLaunchAtLogin()
         }
+
+        // Смена режима ASR → просим бэкенд подгрузить нужную модель
+        appState.$selectedASRMode
+            .dropFirst()
+            .removeDuplicates()
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] mode in
+                self?.prepareModelsForCurrentMode(mode)
+            }
+            .store(in: &cancellables)
 
         // Регистрируем хоткей
         hotkeyManager.register()
@@ -72,16 +85,9 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         case .idle, .done, .error:
             startRecording()
         case .recording:
-            stopRecording()
+            finishRecording()
         case .processing:
             break // Игнорируем пока обрабатывается
-        }
-    }
-
-    /// Останавливает запись только если она идёт (Escape-обработчик)
-    private func stopRecordingIfRecording() {
-        if case .recording = appState.recordingState {
-            stopRecording()
         }
     }
 
@@ -103,8 +109,15 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             return
         }
 
-        guard appState.selectedASRMode == "openai" || appState.modelLoaded else {
-            recordingPanel.showError("Модель ещё не загружена")
+        if appState.selectedASRMode == "openai" && appState.openAIAPIKey.trimmingCharacters(in: .whitespaces).isEmpty {
+            recordingPanel.showError("Добавьте OpenAI API key в настройках")
+            NSLog("Transcriber startRecording blocked: no OpenAI API key")
+            return
+        }
+
+        guard appState.readyForCurrentMode else {
+            let progress = appState.currentModeModelStatus.map { Int($0.progress * 100) } ?? 0
+            recordingPanel.showError("Модель загружается… \(progress)%")
             NSLog("Transcriber startRecording blocked: model not loaded")
             return
         }
@@ -114,9 +127,9 @@ class AppDelegate: NSObject, NSApplicationDelegate {
                 deviceID: appState.selectedInputDeviceID,
                 maxDuration: appState.maxRecordingDuration
             ) { [weak self] in
-                // Автостоп по таймауту
+                // Автостоп по таймауту — завершает запись и отправляет на распознавание
                 DispatchQueue.main.async {
-                    self?.stopRecording()
+                    self?.finishRecording()
                 }
             }
         } catch {
@@ -131,9 +144,6 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         appState.lastTranscription = ""
         NSLog("Transcriber recording started")
 
-        // Регистрируем Escape для остановки записи
-        hotkeyManager.registerEscape()
-
         if appState.soundNotifications {
             NSSound(named: "Tink")?.play()
         }
@@ -141,11 +151,29 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         recordingPanel.show()
     }
 
-    private func stopRecording() {
+    /// Отмена записи (кнопка Stop в панели): аудио выбрасывается,
+    /// ничего не отправляется ни на локальные модели, ни в облако.
+    private func cancelRecording() {
         guard case .recording = appState.recordingState else { return }
 
-        // Снимаем Escape сразу — запись останавливается
-        hotkeyManager.unregisterEscape()
+        if appState.soundNotifications {
+            NSSound(named: "Bottle")?.play()
+        }
+
+        appState.recordingState = .idle
+        recordingPanel.showCancelled()
+
+        audioRecorder.stopRecording { audioURL in
+            if let audioURL {
+                try? FileManager.default.removeItem(at: audioURL)
+            }
+            NSLog("Transcriber recording cancelled, audio discarded")
+        }
+    }
+
+    /// Завершение записи (⌘+⌥+R повторно): аудио отправляется на распознавание
+    private func finishRecording() {
+        guard case .recording = appState.recordingState else { return }
 
         if appState.soundNotifications {
             NSSound(named: "Pop")?.play()
@@ -184,15 +212,23 @@ class AppDelegate: NSObject, NSApplicationDelegate {
 
                         self.appState.lastTranscription = text
 
+                        // Токены облачного распознавания
+                        if let tokens = transcriptionResult.tokensTotal {
+                            self.appState.lastTranscriptionTokens = tokens
+                            self.appState.totalTranscriptionTokens += tokens
+                        } else {
+                            self.appState.lastTranscriptionTokens = nil
+                        }
+
                         let copyResult = self.textInserter.copyText(text)
                         switch copyResult {
                         case .copied:
                             self.appState.recordingState = .done
-                            let message = transcriptionResult.postprocessorError == nil ? "Скопировано" : "Скопировано без LLM"
-                            self.recordingPanel.showDone(message)
-                            if let error = transcriptionResult.postprocessorError {
-                                NSLog("Transcriber LLM fallback: %@", error)
+                            var message = "Скопировано"
+                            if let tokens = transcriptionResult.tokensTotal {
+                                message = "Скопировано · \(tokens) ток."
                             }
+                            self.recordingPanel.showDone(message)
                         case .failed(let message):
                             self.appState.recordingState = .error(message)
                             self.recordingPanel.showError(message)
@@ -235,7 +271,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
                 }
             }
             // Абсолютный путь для разработки
-            let absPath = URL(fileURLWithPath: "/Volumes/THUNDERBOLT/Experiments/Кружок/Transcriber/backend")
+            let absPath = URL(fileURLWithPath: "/Volumes/THUNDERBOLT/Work/Transcriber/backend")
             if FileManager.default.fileExists(atPath: absPath.appendingPathComponent("server.py").path) {
                 return absPath
             }
@@ -245,7 +281,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         let backendDir = bundledBackendDir ?? devBackendDir
 
         // Путь к Python: сначала встроенный venv, потом системный
-        let venvPythonPath = URL(fileURLWithPath: "/Volumes/THUNDERBOLT/Experiments/Кружок/Transcriber/build/python_env/bin/python3").path
+        let venvPythonPath = URL(fileURLWithPath: "/Volumes/THUNDERBOLT/Work/Transcriber/build/python_env/bin/python3").path
         let pythonPath: String
         if let bundled = bundledBackendDir?.appendingPathComponent("bin/python3").path,
            FileManager.default.fileExists(atPath: bundled) {
@@ -303,42 +339,84 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             print("Python backend запущен (PID: \(process.processIdentifier))")
             NSLog("Transcriber backend started: pid=%d", process.processIdentifier)
 
-            // Ждём готовности бэкенда
-            checkBackendHealth(retries: 30) // 30 попыток по 1 сек = 30 сек
+            // Ждём готовности бэкенда и следим за прогрессом загрузки модели
+            startHealthPolling()
         } catch {
             print("Ошибка запуска backend: \(error)")
             NSLog("Transcriber backend start failed: %@", error.localizedDescription)
         }
     }
 
-    private func checkBackendHealth(retries: Int) {
-        guard retries > 0 else {
-            print("Backend не ответил за отведённое время")
+    /// Просит бэкенд загрузить модель для режима и следит за прогрессом
+    private func prepareModelsForCurrentMode(_ mode: String? = nil) {
+        let mode = mode ?? appState.selectedASRMode
+        transcriptionService.prepareModels(mode: mode) { [weak self] health in
+            DispatchQueue.main.async {
+                if let health {
+                    self?.appState.modelStatuses = health.models
+                }
+                self?.startHealthPolling()
+            }
+        }
+    }
+
+    /// Опрашивает /health раз в секунду, пока модель текущего режима не загрузится.
+    /// Обновляет appState.modelStatuses — от этого живут прогресс-бары в UI.
+    private func startHealthPolling() {
+        guard !healthPollingActive else { return }
+        healthPollingActive = true
+        pollHealth(remaining: 600) // максимум 10 минут (первое скачивание модели)
+    }
+
+    private func pollHealth(remaining: Int) {
+        guard remaining > 0 else {
+            healthPollingActive = false
+            NSLog("Transcriber health polling gave up")
             return
         }
 
         transcriptionService.healthCheck { [weak self] health in
-            if let health {
-                DispatchQueue.main.async {
-                    guard let self else { return }
+            DispatchQueue.main.async {
+                guard let self else { return }
+                if let health {
+                    let wasReady = self.appState.backendReady
                     self.appState.backendReady = true
-                    self.appState.modelLoaded = health.model_loaded
-                    if health.model_loaded {
-                        print("Backend готов к работе")
-                        NSLog("Transcriber backend health ok: model loaded")
-                    } else {
-                        print("Backend доступен, но модель ещё не загружена")
-                        NSLog("Transcriber backend health ok: model not loaded yet")
+                    self.appState.modelStatuses = health.models
+
+                    if !wasReady {
+                        NSLog("Transcriber backend is up, preparing models for mode %@", self.appState.selectedASRMode)
+                        // Бэкенд только что поднялся — просим загрузить модель текущего режима
+                        self.transcriptionService.prepareModels(mode: self.appState.selectedASRMode) { prepared in
+                            DispatchQueue.main.async {
+                                if let prepared { self.appState.modelStatuses = prepared.models }
+                            }
+                        }
+                    }
+
+                    if self.appState.readyForCurrentMode {
+                        self.healthPollingActive = false
+                        NSLog("Transcriber ready for mode %@", self.appState.selectedASRMode)
+                        return
+                    }
+                } else if self.appState.backendReady {
+                    // Бэкенд занят тяжёлым импортом (torch) и не отвечает —
+                    // двигаем прогресс локально по серверной оценке времени
+                    self.appState.modelStatuses = self.appState.modelStatuses.map { st in
+                        guard st.state == "loading" || st.state == "downloading" else { return st }
+                        let step = 1.0 / max(st.estimated_sec ?? 30.0, 1.0)
+                        return ModelLoadStatus(
+                            id: st.id, name: st.name, state: st.state,
+                            progress: min(st.progress + step, 0.97),
+                            message: st.message, estimated_sec: st.estimated_sec
+                        )
                     }
                 }
 
-                if health.model_loaded {
-                    return
+                DispatchQueue.global().asyncAfter(deadline: .now() + 1) {
+                    DispatchQueue.main.async {
+                        self.pollHealth(remaining: remaining - 1)
+                    }
                 }
-            }
-
-            DispatchQueue.global().asyncAfter(deadline: .now() + 1) {
-                self?.checkBackendHealth(retries: retries - 1)
             }
         }
     }
@@ -373,19 +451,6 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         NSLog("Transcriber permissions: microphone=%ld", micStatus.rawValue)
         if micStatus == .notDetermined {
             AVCaptureDevice.requestAccess(for: .audio) { _ in }
-        }
-    }
-
-    private func showPermissionAlert(title: String, message: String) {
-        let alert = NSAlert()
-        alert.messageText = title
-        alert.informativeText = message
-        alert.alertStyle = .warning
-        alert.addButton(withTitle: "Открыть настройки")
-        alert.addButton(withTitle: "Позже")
-
-        if alert.runModal() == .alertFirstButtonReturn {
-            NSWorkspace.shared.open(URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy")!)
         }
     }
 }

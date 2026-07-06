@@ -119,10 +119,21 @@ class AudioRecorder: NSObject {
 
     // MARK: - Device enumeration
 
-    /// Возвращает список доступных аудиоустройств ввода
+    /// Возвращает список доступных аудиоустройств ввода.
+    /// id — это UID устройства (kAudioDevicePropertyDeviceUID): в отличие от
+    /// числового AudioDeviceID он не меняется после перезагрузки системы.
     static func availableInputDevices() -> [(id: String, name: String)] {
         var devices: [(id: String, name: String)] = []
         devices.append((id: "default", name: "Системный (по умолчанию)"))
+        for device in inputDevicesWithIDs() {
+            devices.append((id: device.uid, name: device.name))
+        }
+        return devices
+    }
+
+    /// Перечисляет устройства ввода: (CoreAudio ID, стабильный UID, имя)
+    private static func inputDevicesWithIDs() -> [(deviceID: AudioDeviceID, uid: String, name: String)] {
+        var result: [(deviceID: AudioDeviceID, uid: String, name: String)] = []
 
         var propertyAddress = AudioObjectPropertyAddress(
             mSelector: kAudioHardwarePropertyDevices,
@@ -135,7 +146,7 @@ class AudioRecorder: NSObject {
             AudioObjectID(kAudioObjectSystemObject),
             &propertyAddress, 0, nil, &dataSize
         )
-        guard status == noErr else { return devices }
+        guard status == noErr else { return result }
 
         let deviceCount = Int(dataSize) / MemoryLayout<AudioDeviceID>.size
         var deviceIDs = [AudioDeviceID](repeating: 0, count: deviceCount)
@@ -164,7 +175,7 @@ class AudioRecorder: NSObject {
             let hasInput = bufferList.reduce(0) { $0 + Int($1.mNumberChannels) } > 0
             guard hasInput else { continue }
 
-            // Получаем имя устройства через CFString
+            // Имя устройства
             var nameAddress = AudioObjectPropertyAddress(
                 mSelector: kAudioDevicePropertyDeviceNameCFString,
                 mScope: kAudioObjectPropertyScopeGlobal,
@@ -175,10 +186,20 @@ class AudioRecorder: NSObject {
             let nameStatus = AudioObjectGetPropertyData(deviceID, &nameAddress, 0, nil, &nameSize, &cfName)
             let deviceName = nameStatus == noErr ? (cfName as String) : "Unknown Device"
 
-            devices.append((id: String(deviceID), name: deviceName))
+            // Стабильный UID
+            var uidAddress = AudioObjectPropertyAddress(
+                mSelector: kAudioDevicePropertyDeviceUID,
+                mScope: kAudioObjectPropertyScopeGlobal,
+                mElement: kAudioObjectPropertyElementMain
+            )
+            var cfUID: CFString = "" as CFString
+            var uidSize = UInt32(MemoryLayout<CFString>.size)
+            guard AudioObjectGetPropertyData(deviceID, &uidAddress, 0, nil, &uidSize, &cfUID) == noErr else { continue }
+
+            result.append((deviceID: deviceID, uid: cfUID as String, name: deviceName))
         }
 
-        return devices
+        return result
     }
 
     // MARK: - Recording
@@ -396,8 +417,7 @@ class AudioRecorder: NSObject {
 
         guard let deviceID, deviceID != "default" else { return }
 
-        guard let targetDeviceID = Self.resolveDeviceID(from: deviceID),
-              Self.availableInputDevices().contains(where: { $0.id == deviceID }) else {
+        guard let targetDeviceID = Self.resolveDeviceID(from: deviceID) else {
             print("AudioRecorder: устройство '\(deviceID)' недоступно — используется системный микрофон по умолчанию.")
             return
         }
@@ -430,9 +450,9 @@ class AudioRecorder: NSObject {
         }
     }
 
-    private static func resolveDeviceID(from stringValue: String) -> AudioDeviceID? {
-        guard let numericValue = UInt32(stringValue) else { return nil }
-        return AudioDeviceID(numericValue)
+    /// Находит текущий AudioDeviceID по сохранённому UID устройства
+    private static func resolveDeviceID(from uid: String) -> AudioDeviceID? {
+        inputDevicesWithIDs().first(where: { $0.uid == uid })?.deviceID
     }
 
     private static func currentDefaultInputDeviceID() throws -> AudioDeviceID {

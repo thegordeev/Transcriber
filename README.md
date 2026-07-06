@@ -1,21 +1,23 @@
 # Transcriber
 
-Native macOS menu bar application for Russian speech-to-text using [GigaAM-v3](https://huggingface.co/ai-sage/GigaAM-RNNT/tree/e2e_rnnt) — a state-of-the-art Russian ASR model by SberDevices.
+Native macOS menu bar application for Russian speech-to-text. Version **2.1** — see [docs/CHANGELOG.md](docs/CHANGELOG.md).
 
-Press **⌘+⌥+R** anywhere to record your voice. The app transcribes speech and automatically pastes the result into the active text field.
+Press **⌘+⌥+R** anywhere to record your voice. Press it again to transcribe — the result lands in the clipboard. The ✕ button on the floating pill cancels the recording without sending anything anywhere.
 
 ![Preview](preview.png)
 
 ## Features
 
-- **GigaAM-v3 Russian ASR** — multiple model variants (E2E RNNT, E2E CTC, RNNT, CTC), switchable from the menu bar
-- **Global hotkey ⌘+⌥+R** — start/stop recording from any app, implemented via Carbon API (no Input Monitoring permission needed)
-- **Auto-paste** — recognized text is placed in the clipboard and pasted via ⌘+V simulation (requires Accessibility permission)
+- **Three ASR engines** — [Whisper large-v3](https://huggingface.co/mlx-community/whisper-large-v3-mlx) (local, MLX), [GigaAM-v3](https://huggingface.co/ai-sage/GigaAM-v3) (local, best Russian), GPT-4o Transcribe (OpenAI cloud, needs API key)
+- **Lazy model loading with progress** — only the model for the selected engine is loaded; settings show per-model badges and a progress bar, the menu bar shows "Загрузка модели… N%". Cloud mode loads nothing and is ready instantly
+- **Token counter for cloud mode** — tokens spent per recording and in total, shown in the menu bar and Settings
+- **True cancel** — the ✕ button discards the recording; no audio is sent to local models or the cloud
+- **Filler-word cleanup** — configurable list of words/phrases removed from the result
+- **Global hotkey ⌘+⌥+R** — start/finish recording from any app, implemented via Carbon API (no Input Monitoring permission needed)
 - **Compact pill indicator** — floating recording indicator designed in Figma, with real-time audio level visualization (11 independent frequency bars)
-- **Multiple indicator states** — recording (timer + audio bars), processing (spinner), done (checkmark), error (exclamation mark with orange background)
 - **Menu bar icon** — SVG sound wave icon, adapts automatically to light/dark mode via macOS template images
 - **Embedded Python backend** — FastAPI server bundled inside the .app, starts automatically on launch
-- **Microphone selection** — choose any input device from Settings
+- **Microphone selection** — choose any input device from Settings (identified by stable device UID, survives reboots)
 - **macOS 13+ support** — built with Swift Package Manager, no Xcode project required
 
 ## Architecture
@@ -32,17 +34,20 @@ Transcriber/
 │           └── UI/                  # RecordingPanelController, SettingsView
 ├── backend/                        # Python backend
 │   ├── server.py                   # FastAPI server (port 19876)
-│   ├── transcriber.py              # GigaAM model wrapper
-│   ├── models_manager.py           # Model loading + ffmpeg patch
+│   ├── transcriber.py              # Whisper / GigaAM / OpenAI transcription
+│   ├── models_manager.py           # Lazy model loading with progress + ffmpeg patch
+│   ├── postprocessor.py            # Filler-word cleanup
 │   └── requirements.txt
 ├── scripts/
 │   ├── setup_backend.sh            # Create Python venv + install dependencies
 │   └── build_app.sh                # Full build: Swift + Python + .app bundle
+├── docs/                           # CHANGELOG, PRD, build guide, plans
+├── tests/                          # Backend + Swift contract tests
 ├── app-logo.icon/                  # macOS 26+ icon bundle (purple wave design)
 └── svg.svg                         # Menu bar icon SVG
 ```
 
-The app consists of two parts: a native Swift menu bar app (frontend) and an embedded Python FastAPI server (backend). On launch, the Swift app starts the Python backend, which loads the GigaAM-v3 model. When the user presses ⌘+⌥+R, audio is recorded as a 16kHz mono WAV file, sent to the backend via HTTP multipart upload, and the transcribed text is pasted into the active app.
+The app consists of two parts: a native Swift menu bar app (frontend) and an embedded Python FastAPI server (backend). On launch, the Swift app starts the Python backend and asks it (via `POST /models/prepare`) to load only the model needed for the selected ASR engine; loading progress is polled via `GET /health`. When the user presses ⌘+⌥+R, audio is recorded as a 16kHz mono WAV file, sent to the backend via HTTP multipart upload, and the transcribed text is copied to the clipboard.
 
 ## Build & Install
 
@@ -85,13 +90,12 @@ If Accessibility is not granted, recognized text will be copied to the clipboard
 ## Usage
 
 1. Launch Transcriber — it appears as a sound wave icon in the menu bar
-2. Wait for the model to load (~7 seconds on first launch)
-3. Place your cursor in any text field
-4. Press **⌘+⌥+R** to start recording
-5. Speak in Russian
-6. Press **⌘+⌥+R** again to stop (or it auto-stops after the configured timeout)
-7. The pill indicator shows "Обработка..." while transcribing
-8. Recognized text is automatically pasted at the cursor position
+2. For local engines, wait for the model to load (progress shown in the menu bar and Settings); the cloud engine (GPT-4o Transcribe) is ready instantly
+3. Press **⌘+⌥+R** to start recording and speak
+4. Press **⌘+⌥+R** again to finish and transcribe (or it auto-stops after the configured timeout)
+5. To discard the recording without transcribing (and without spending tokens), click the **✕** button on the floating pill
+6. The pill shows "Обработка..." while transcribing, then "Скопировано" (with the token count in cloud mode)
+7. Paste the recognized text with ⌘+V
 
 ## Design
 

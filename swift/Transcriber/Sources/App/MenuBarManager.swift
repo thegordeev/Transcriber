@@ -80,20 +80,29 @@ class MenuBarManager: NSObject {
         // Статус
         let statusText: String
         switch appState.recordingState {
-        case .idle:
-            statusText = (appState.backendReady && appState.modelLoaded) ? "Готов (⌘+⌥+R)" : "Загрузка модели..."
+        case .idle, .done:
+            statusText = idleStatusText()
         case .recording:
             statusText = "Запись... (⌘+⌥+R — стоп)"
         case .processing:
             statusText = "Обработка..."
-        case .done:
-            statusText = "Готов (⌘+⌥+R)"
         case .error(let msg):
             statusText = "Ошибка: \(msg)"
         }
         let statusMenuItem = NSMenuItem(title: statusText, action: nil, keyEquivalent: "")
         statusMenuItem.isEnabled = false
         menu.addItem(statusMenuItem)
+
+        // Счётчик токенов облачного распознавания
+        if appState.selectedASRMode == "openai" {
+            var tokensLine = "Токены: \(appState.totalTranscriptionTokens) всего"
+            if let last = appState.lastTranscriptionTokens {
+                tokensLine = "Токены: \(last) послед. · \(appState.totalTranscriptionTokens) всего"
+            }
+            let tokensItem = NSMenuItem(title: tokensLine, action: nil, keyEquivalent: "")
+            tokensItem.isEnabled = false
+            menu.addItem(tokensItem)
+        }
 
         menu.addItem(NSMenuItem.separator())
 
@@ -107,7 +116,7 @@ class MenuBarManager: NSObject {
             keyEquivalent: ""
         )
         recordItem.target = self
-        recordItem.isEnabled = (appState.backendReady && appState.modelLoaded) || isRecording
+        recordItem.isEnabled = appState.readyForCurrentMode || isRecording
         menu.addItem(recordItem)
 
         menu.addItem(NSMenuItem.separator())
@@ -135,6 +144,26 @@ class MenuBarManager: NSObject {
         menu.addItem(quitItem)
 
         self.statusItem.menu = menu
+    }
+
+    /// Статус в покое: готов / загрузка модели с процентом
+    private func idleStatusText() -> String {
+        guard appState.backendReady else { return "Запуск бэкенда..." }
+        if appState.readyForCurrentMode {
+            return appState.selectedASRMode == "openai" ? "Готов — облако (⌘+⌥+R)" : "Готов (⌘+⌥+R)"
+        }
+        guard let status = appState.currentModeModelStatus else { return "Загрузка модели..." }
+        let percent = Int(status.progress * 100)
+        switch status.state {
+        case "downloading":
+            return "Скачивание модели… \(percent)%"
+        case "loading":
+            return "Загрузка модели… \(percent)%"
+        case "error":
+            return "Ошибка загрузки модели"
+        default:
+            return "Модель не загружена"
+        }
     }
 
     // MARK: - Actions

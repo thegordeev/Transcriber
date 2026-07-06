@@ -1,13 +1,21 @@
 import Foundation
 import Combine
 
+/// Статус загрузки одной модели (приходит из /health бэкенда)
+struct ModelLoadStatus: Codable, Identifiable, Equatable {
+    let id: String
+    let name: String
+    let state: String  // not_loaded | downloading | loading | loaded | error
+    let progress: Double
+    let message: String
+    let estimated_sec: Double?
+}
+
 /// Центральное хранилище состояния приложения
 class AppState: ObservableObject {
-    static let defaultLLMEndpoint = "https://api.openai.com/v1/chat/completions"
-    static let defaultLLMModel = "gpt-4o-mini"
-    static let defaultLLMPrompt = "Слей две транскрипции одного аудио. Исправь только явные ASR-ошибки, пунктуацию и регистр. Русский бери из GigaAM, английские слова/бренды/UI из Whisper. Не добавляй факты. Верни только итоговый текст."
     static let defaultFillerWords = "э-э, эм, ну, вот, значит, как бы, короче, типа, вообще-то, собственно, допустим, получается, понимаешь, слушай, ага, угу, ладно, хорошо, в общем, то есть"
-    private static let llmAPIKeyAccount = "llmPostprocessorAPIKey"
+    // Аккаунт в Keychain оставлен со старым именем, чтобы не потерять сохранённый ключ
+    private static let openAIAPIKeyAccount = "llmPostprocessorAPIKey"
 
     // MARK: - Состояние записи
     enum RecordingState {
@@ -41,14 +49,26 @@ class AppState: ObservableObject {
     @Published var soundNotifications: Bool {
         didSet { UserDefaults.standard.set(soundNotifications, forKey: "soundNotifications") }
     }
+    /// UID устройства ввода (стабилен между перезагрузками), nil = системный по умолчанию
     @Published var selectedInputDeviceID: String? {
-        didSet { UserDefaults.standard.set(selectedInputDeviceID, forKey: "selectedInputDeviceID") }
+        didSet { UserDefaults.standard.set(selectedInputDeviceID, forKey: "selectedInputDeviceUID") }
     }
 
     // MARK: - ASR настройки
-    /// "dual" | "whisper" | "gigaam"
+    /// "whisper" | "gigaam" | "openai"
     @Published var selectedASRMode: String {
         didSet { UserDefaults.standard.set(selectedASRMode, forKey: "selectedASRMode") }
+    }
+
+    // MARK: - OpenAI (для облачного GPT-4o Transcribe)
+    @Published var openAIAPIKey: String {
+        didSet { KeychainService.shared.save(openAIAPIKey, account: Self.openAIAPIKeyAccount) }
+    }
+
+    // MARK: - Подсчёт токенов облачного распознавания
+    @Published var lastTranscriptionTokens: Int? = nil
+    @Published var totalTranscriptionTokens: Int {
+        didSet { UserDefaults.standard.set(totalTranscriptionTokens, forKey: "totalTranscriptionTokens") }
     }
 
     // MARK: - Локальная очистка
@@ -59,30 +79,33 @@ class AppState: ObservableObject {
         didSet { UserDefaults.standard.set(localFillerWords, forKey: "localFillerWords") }
     }
 
-    // MARK: - LLM настройки
-    @Published var llmPostprocessorEnabled: Bool {
-        didSet { UserDefaults.standard.set(llmPostprocessorEnabled, forKey: "llmPostprocessorEnabled") }
-    }
-    @Published var llmPostprocessorEndpoint: String {
-        didSet { UserDefaults.standard.set(llmPostprocessorEndpoint, forKey: "llmPostprocessorEndpoint") }
-    }
-    @Published var llmPostprocessorModel: String {
-        didSet { UserDefaults.standard.set(llmPostprocessorModel, forKey: "llmPostprocessorModel") }
-    }
-    @Published var llmPostprocessorAPIKey: String {
-        didSet { KeychainService.shared.save(llmPostprocessorAPIKey, account: Self.llmAPIKeyAccount) }
-    }
-    @Published var llmPostprocessorPrompt: String {
-        didSet { UserDefaults.standard.set(llmPostprocessorPrompt, forKey: "llmPostprocessorPrompt") }
-    }
-    @Published var llmMaxOutputTokens: Int {
-        didSet { UserDefaults.standard.set(llmMaxOutputTokens, forKey: "llmMaxOutputTokens") }
-    }
-    @Published var llmPostprocessorStatus: String = "Не проверено"
-
     // MARK: - Backend
-    @Published var modelLoaded: Bool = false
     @Published var backendReady: Bool = false
+    @Published var modelStatuses: [ModelLoadStatus] = []
+
+    /// Готова ли модель для текущего режима ASR
+    var readyForCurrentMode: Bool {
+        guard backendReady else { return false }
+        switch selectedASRMode {
+        case "openai":
+            return true
+        case "whisper":
+            return modelStatuses.first(where: { $0.id == "whisper_large_v3" })?.state == "loaded"
+        case "gigaam":
+            return modelStatuses.first(where: { $0.id == "v3_e2e_rnnt" })?.state == "loaded"
+        default:
+            return false
+        }
+    }
+
+    /// Статус модели текущего режима (для прогресс-бара), nil для облачного режима
+    var currentModeModelStatus: ModelLoadStatus? {
+        switch selectedASRMode {
+        case "whisper": return modelStatuses.first(where: { $0.id == "whisper_large_v3" })
+        case "gigaam": return modelStatuses.first(where: { $0.id == "v3_e2e_rnnt" })
+        default: return nil
+        }
+    }
 
     // MARK: - Последний результат
     @Published var lastTranscription: String = ""
@@ -99,31 +122,24 @@ class AppState: ObservableObject {
         self.hotkeyKeyCode = UInt16(defaults.object(forKey: "hotkeyKeyCode") as? Int ?? 14)
 
         self.maxRecordingDuration = defaults.object(forKey: "maxRecordingDuration") as? TimeInterval ?? 1200
-        self.selectedInputDeviceID = defaults.string(forKey: "selectedInputDeviceID")
-        self.selectedASRMode = defaults.string(forKey: "selectedASRMode") ?? "dual"
+        // Раньше хранился числовой AudioDeviceID — он менялся после перезагрузки.
+        // Теперь храним стабильный UID под новым ключом; старое значение игнорируем.
+        self.selectedInputDeviceID = defaults.string(forKey: "selectedInputDeviceUID")
+
+        // Режим "dual" удалён в v2.1 — мигрируем на whisper
+        let savedMode = defaults.string(forKey: "selectedASRMode") ?? "whisper"
+        self.selectedASRMode = savedMode == "dual" ? "whisper" : savedMode
 
         self.localCleanupEnabled = defaults.object(forKey: "localCleanupEnabled") as? Bool ?? false
         self.localFillerWords = defaults.string(forKey: "localFillerWords") ?? Self.defaultFillerWords
 
-        self.llmPostprocessorEnabled = defaults.object(forKey: "llmPostprocessorEnabled") as? Bool ?? false
-
-        // Мигрируем устаревший endpoint если он был /responses
-        let savedEndpoint = defaults.string(forKey: "llmPostprocessorEndpoint") ?? Self.defaultLLMEndpoint
-        self.llmPostprocessorEndpoint = savedEndpoint
-
-        let savedModel = defaults.string(forKey: "llmPostprocessorModel") ?? Self.defaultLLMModel
-        self.llmPostprocessorModel = savedModel
-
-        self.llmPostprocessorAPIKey = KeychainService.shared.load(account: Self.llmAPIKeyAccount)
-        self.llmPostprocessorPrompt = defaults.string(forKey: "llmPostprocessorPrompt") ?? Self.defaultLLMPrompt
-        self.llmMaxOutputTokens = defaults.object(forKey: "llmMaxOutputTokens") as? Int ?? 1024
+        self.openAIAPIKey = KeychainService.shared.load(account: Self.openAIAPIKeyAccount)
+        self.totalTranscriptionTokens = defaults.object(forKey: "totalTranscriptionTokens") as? Int ?? 0
     }
 
     /// Явное сохранение всех настроек (вызывается при закрытии окна настроек)
     func saveAllSettings() {
-        UserDefaults.standard.set(llmPostprocessorPrompt, forKey: "llmPostprocessorPrompt")
         UserDefaults.standard.set(localFillerWords, forKey: "localFillerWords")
-        UserDefaults.standard.set(llmMaxOutputTokens, forKey: "llmMaxOutputTokens")
         UserDefaults.standard.synchronize()
     }
 }
