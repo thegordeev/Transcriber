@@ -66,6 +66,10 @@ class TranscriptionService {
         appendMultipartField(name: "llm_model", value: appState.llmPostprocessorModel, boundary: boundary, body: &body)
         appendMultipartField(name: "llm_api_key", value: appState.llmPostprocessorAPIKey, boundary: boundary, body: &body)
         appendMultipartField(name: "llm_prompt", value: appState.llmPostprocessorPrompt, boundary: boundary, body: &body)
+        appendMultipartField(name: "llm_max_output_tokens", value: "\(appState.llmMaxOutputTokens)", boundary: boundary, body: &body)
+        appendMultipartField(name: "local_cleanup_enabled", value: appState.localCleanupEnabled ? "true" : "false", boundary: boundary, body: &body)
+        appendMultipartField(name: "local_filler_words", value: appState.localFillerWords, boundary: boundary, body: &body)
+        appendMultipartField(name: "asr_mode", value: appState.selectedASRMode, boundary: boundary, body: &body)
         body.append("--\(boundary)--\r\n".data(using: .utf8)!)
         request.httpBody = body
 
@@ -152,6 +156,54 @@ class TranscriptionService {
         body.append("\r\n".data(using: .utf8)!)
     }
 
+    // MARK: - LLM Process (тест промпта)
+
+    func llmProcess(
+        gigaamText: String,
+        whisperText: String,
+        completion: @escaping (LLMProcessResponse?) -> Void
+    ) {
+        guard let url = URL(string: "\(baseURL)/llm/process") else {
+            completion(nil)
+            return
+        }
+
+        var components = URLComponents()
+        components.queryItems = [
+            URLQueryItem(name: "gigaam_text", value: gigaamText),
+            URLQueryItem(name: "whisper_text", value: whisperText),
+            URLQueryItem(name: "llm_enabled", value: appState.llmPostprocessorEnabled ? "true" : "false"),
+            URLQueryItem(name: "llm_endpoint", value: appState.llmPostprocessorEndpoint),
+            URLQueryItem(name: "llm_model", value: appState.llmPostprocessorModel),
+            URLQueryItem(name: "llm_api_key", value: appState.llmPostprocessorAPIKey),
+            URLQueryItem(name: "llm_prompt", value: appState.llmPostprocessorPrompt),
+            URLQueryItem(name: "llm_max_output_tokens", value: "\(appState.llmMaxOutputTokens)"),
+            URLQueryItem(name: "local_cleanup_enabled", value: appState.localCleanupEnabled ? "true" : "false"),
+            URLQueryItem(name: "local_filler_words", value: appState.localFillerWords),
+        ]
+
+        guard let body = components.percentEncodedQuery?.data(using: .utf8) else {
+            completion(nil)
+            return
+        }
+
+        var request = URLRequest(url: url)
+        request.httpMethod = "POST"
+        request.setValue("application/x-www-form-urlencoded", forHTTPHeaderField: "Content-Type")
+        request.timeoutInterval = 60
+        request.httpBody = body
+
+        URLSession.shared.dataTask(with: request) { data, response, error in
+            guard error == nil,
+                  let data = data,
+                  let result = try? JSONDecoder().decode(LLMProcessResponse.self, from: data) else {
+                completion(nil)
+                return
+            }
+            completion(result)
+        }.resume()
+    }
+
     // MARK: - Model Management
 
     func activateModel(modelID: String, completion: @escaping (Bool) -> Void) {
@@ -232,6 +284,12 @@ struct BackendHealthResponse: Codable {
     let status: String
     let active_model: String?
     let model_loaded: Bool
+}
+
+struct LLMProcessResponse: Codable {
+    let text: String
+    let used_llm: Bool
+    let error: String?
 }
 
 enum TranscriptionError: LocalizedError {

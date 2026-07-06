@@ -27,9 +27,11 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         transcriptionService = TranscriptionService(appState: appState)
         audioRecorder = AudioRecorder(appState: appState)
         textInserter = TextInserter()
-        hotkeyManager = HotkeyManager(appState: appState, onToggleRecording: { [weak self] in
-            self?.toggleRecording()
-        })
+        hotkeyManager = HotkeyManager(
+            appState: appState,
+            onToggleRecording: { [weak self] in self?.toggleRecording() },
+            onEscape: { [weak self] in self?.stopRecordingIfRecording() }
+        )
         menuBarManager = MenuBarManager(appState: appState, delegate: self)
         recordingPanel = RecordingPanelController(appState: appState, onStop: { [weak self] in
             self?.stopRecording()
@@ -58,6 +60,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationWillTerminate(_ notification: Notification) {
+        appState.saveAllSettings()
         stopBackend()
         hotkeyManager.unregister()
     }
@@ -72,6 +75,13 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             stopRecording()
         case .processing:
             break // Игнорируем пока обрабатывается
+        }
+    }
+
+    /// Останавливает запись только если она идёт (Escape-обработчик)
+    private func stopRecordingIfRecording() {
+        if case .recording = appState.recordingState {
+            stopRecording()
         }
     }
 
@@ -93,7 +103,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             return
         }
 
-        guard appState.modelLoaded else {
+        guard appState.selectedASRMode == "openai" || appState.modelLoaded else {
             recordingPanel.showError("Модель ещё не загружена")
             NSLog("Transcriber startRecording blocked: model not loaded")
             return
@@ -121,6 +131,9 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         appState.lastTranscription = ""
         NSLog("Transcriber recording started")
 
+        // Регистрируем Escape для остановки записи
+        hotkeyManager.registerEscape()
+
         if appState.soundNotifications {
             NSSound(named: "Tink")?.play()
         }
@@ -130,6 +143,9 @@ class AppDelegate: NSObject, NSApplicationDelegate {
 
     private func stopRecording() {
         guard case .recording = appState.recordingState else { return }
+
+        // Снимаем Escape сразу — запись останавливается
+        hotkeyManager.unregisterEscape()
 
         if appState.soundNotifications {
             NSSound(named: "Pop")?.play()
@@ -219,7 +235,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
                 }
             }
             // Абсолютный путь для разработки
-            let absPath = URL(fileURLWithPath: "/Users/gordeev/Documents/Experiments/Кружок/Transcriber/backend")
+            let absPath = URL(fileURLWithPath: "/Volumes/THUNDERBOLT/Experiments/Кружок/Transcriber/backend")
             if FileManager.default.fileExists(atPath: absPath.appendingPathComponent("server.py").path) {
                 return absPath
             }
@@ -229,7 +245,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         let backendDir = bundledBackendDir ?? devBackendDir
 
         // Путь к Python: сначала встроенный venv, потом системный
-        let venvPythonPath = URL(fileURLWithPath: "/Users/gordeev/Documents/Experiments/Кружок/Transcriber/build/python_env/bin/python3").path
+        let venvPythonPath = URL(fileURLWithPath: "/Volumes/THUNDERBOLT/Experiments/Кружок/Transcriber/build/python_env/bin/python3").path
         let pythonPath: String
         if let bundled = bundledBackendDir?.appendingPathComponent("bin/python3").path,
            FileManager.default.fileExists(atPath: bundled) {

@@ -4,12 +4,15 @@ Transcriber — ядро распознавания речи.
 """
 
 import os
+import json
 import logging
 import tempfile
 import time
+import uuid
 from pathlib import Path
 from typing import Optional
 from concurrent.futures import ThreadPoolExecutor, as_completed
+from urllib import request
 
 import soundfile as sf
 import numpy as np
@@ -23,6 +26,9 @@ logger = logging.getLogger(__name__)
 MAX_SEGMENT_SECONDS = 25
 # Частота дискретизации для GigaAM
 SAMPLE_RATE = 16000
+OPENAI_TRANSCRIBE_ENDPOINT = "https://api.openai.com/v1/audio/transcriptions"
+OPENAI_TRANSCRIBE_MODEL = "gpt-4o-transcribe"
+OPENAI_MAX_UPLOAD_BYTES = 24 * 1024 * 1024
 
 
 class Transcriber:
@@ -36,6 +42,7 @@ class Transcriber:
         self,
         audio_path: str,
         postprocessor_settings: Optional[PostprocessorSettings] = None,
+        asr_mode: str = "dual",
     ) -> dict:
         """
         Распознаёт аудиофайл. Для длинных записей автоматически
@@ -46,11 +53,19 @@ class Transcriber:
         """
         start_time = time.time()
         effective_audio_path = audio_path
+        settings = postprocessor_settings or PostprocessorSettings(enabled=False)
 
-        whisper_model = self.models_manager.get_loaded_model(ModelVariant.WHISPER_LARGE_V3)
-        gigaam_model = self.models_manager.get_loaded_model(ModelVariant.V3_E2E_RNNT)
-        if whisper_model is None or gigaam_model is None:
-            raise RuntimeError("Dual-ASR модели не загружены. Перезапустите приложение.")
+        whisper_model = None
+        gigaam_model = None
+        if asr_mode in ("dual", "whisper", "gigaam"):
+            whisper_model = self.models_manager.get_loaded_model(ModelVariant.WHISPER_LARGE_V3)
+            gigaam_model = self.models_manager.get_loaded_model(ModelVariant.V3_E2E_RNNT)
+        if asr_mode in ("dual", "whisper") and whisper_model is None:
+            raise RuntimeError("Whisper модель не загружена. Перезапустите приложение.")
+        if asr_mode in ("dual", "gigaam") and gigaam_model is None:
+            raise RuntimeError("GigaAM модель не загружена. Перезапустите приложение.")
+        if asr_mode not in ("dual", "whisper", "gigaam", "openai"):
+            raise ValueError(f"Неизвестный режим ASR: {asr_mode}")
 
         try:
             audio_data, sr = sf.read(audio_path)
@@ -74,29 +89,63 @@ class Transcriber:
                 f"trim_start={trim_info['start_sec']:.2f}s, trim_end={trim_info['end_sec']:.2f}s"
             )
 
-            whisper_text = self._transcribe_whisper(effective_audio_path, whisper_model)
-            if sr != SAMPLE_RATE:
-                gigaam_audio_data = self._resample(audio_data, sr, SAMPLE_RATE)
-                gigaam_sr = SAMPLE_RATE
+            if asr_mode == "openai":
+                openai_text = self._transcribe_openai(effective_audio_path, audio_data, sr, settings)
+                logger.info("OpenAI GPT-4o Transcribe transcript: '%s...'", openai_text[:100])
+                gigaam_text = openai_text
+                whisper_text = ""
+            elif asr_mode in ("dual", "whisper"):
+                whisper_text = self._transcribe_whisper(effective_audio_path, whisper_model)
+                logger.info("Whisper transcript: '%s...'", whisper_text[:100])
+
+                # GigaAM транскрипция (если нужна)
+                if asr_mode == "dual":
+                    if sr != SAMPLE_RATE:
+                        gigaam_audio_data = self._resample(audio_data, sr, SAMPLE_RATE)
+                        gigaam_sr = SAMPLE_RATE
+                    else:
+                        gigaam_audio_data = audio_data
+                        gigaam_sr = sr
+
+                    if audio_duration_sec <= MAX_SEGMENT_SECONDS:
+                        gigaam_text = self._transcribe_short(effective_audio_path, gigaam_model)
+                    else:
+                        gigaam_text = self._transcribe_long(
+                            effective_audio_path,
+                            gigaam_audio_data,
+                            gigaam_sr,
+                            audio_duration_sec,
+                            gigaam_model,
+                        )
+                    logger.info("GigaAM transcript: '%s...'", gigaam_text[:100])
+                else:
+                    gigaam_text = ""
+            elif asr_mode == "gigaam":
+                whisper_text = ""
+                if sr != SAMPLE_RATE:
+                    gigaam_audio_data = self._resample(audio_data, sr, SAMPLE_RATE)
+                    gigaam_sr = SAMPLE_RATE
+                else:
+                    gigaam_audio_data = audio_data
+                    gigaam_sr = sr
+
+                if audio_duration_sec <= MAX_SEGMENT_SECONDS:
+                    gigaam_text = self._transcribe_short(effective_audio_path, gigaam_model)
+                else:
+                    gigaam_text = self._transcribe_long(
+                        effective_audio_path,
+                        gigaam_audio_data,
+                        gigaam_sr,
+                        audio_duration_sec,
+                        gigaam_model,
+                    )
+                logger.info("GigaAM transcript: '%s...'", gigaam_text[:100])
             else:
-                gigaam_audio_data = audio_data
-                gigaam_sr = sr
+                whisper_text = ""
+                gigaam_text = ""
 
-            if audio_duration_sec <= MAX_SEGMENT_SECONDS:
-                gigaam_text = self._transcribe_short(effective_audio_path, gigaam_model)
-            else:
-                gigaam_text = self._transcribe_long(
-                    effective_audio_path,
-                    gigaam_audio_data,
-                    gigaam_sr,
-                    audio_duration_sec,
-                    gigaam_model,
-                )
+            logger.info("ASR mode: %s", asr_mode)
 
-            logger.info("GigaAM transcript: '%s...'", gigaam_text[:100])
-            logger.info("Whisper transcript: '%s...'", whisper_text[:100])
-
-            settings = postprocessor_settings or PostprocessorSettings(enabled=False)
             postprocessor_result = TranscriptPostprocessor(settings).merge(
                 gigaam_text=gigaam_text,
                 whisper_text=whisper_text,
@@ -122,6 +171,7 @@ class Transcriber:
             "audio_duration_sec": round(audio_duration_sec, 1),
             "postprocessor_used": postprocessor_result.used_llm,
             "postprocessor_error": postprocessor_result.error,
+            "asr_mode": asr_mode,
         }
 
     def _transcribe_whisper(self, audio_path: str, model: LoadedWhisperModel) -> str:
@@ -146,9 +196,94 @@ class Transcriber:
         text = result.get("text", "") if isinstance(result, dict) else str(result)
         return text.strip()
 
+    def _transcribe_openai(
+        self,
+        audio_path: str,
+        audio_data: np.ndarray,
+        sr: int,
+        settings: PostprocessorSettings,
+    ) -> str:
+        api_key = settings.api_key.strip() or os.environ.get("OPENAI_API_KEY", "").strip()
+        if not api_key:
+            raise RuntimeError("OpenAI API key is required for GPT-4o Transcribe.")
+
+        upload_path = audio_path
+        temp_upload_path = None
+        try:
+            if os.path.getsize(upload_path) > OPENAI_MAX_UPLOAD_BYTES:
+                temp_upload_path = self._write_temp_flac(audio_data, sr)
+                upload_path = temp_upload_path
+                if os.path.getsize(upload_path) > OPENAI_MAX_UPLOAD_BYTES:
+                    raise RuntimeError("Аудиофайл больше лимита OpenAI 25 MB даже после FLAC-сжатия.")
+
+            response_data = self._post_openai_transcription(upload_path, api_key)
+            text = response_data.get("text")
+            if not isinstance(text, str):
+                raise ValueError("OpenAI transcription response has no text")
+            return text.strip()
+        finally:
+            if temp_upload_path:
+                try:
+                    os.unlink(temp_upload_path)
+                except OSError:
+                    pass
+
+    def _post_openai_transcription(self, audio_path: str, api_key: str) -> dict:
+        boundary = f"----TranscriberBoundary{uuid.uuid4().hex}"
+        filename = Path(audio_path).name
+        content_type = "audio/flac" if filename.lower().endswith(".flac") else "audio/wav"
+        with open(audio_path, "rb") as audio_file:
+            audio_bytes = audio_file.read()
+
+        body = b"".join([
+            self._multipart_field(boundary, "model", OPENAI_TRANSCRIBE_MODEL),
+            self._multipart_field(boundary, "response_format", "json"),
+            self._multipart_field(
+                boundary,
+                "prompt",
+                "Russian speech may contain English product names, app names, UI labels, and model names.",
+            ),
+            self._multipart_file(boundary, "file", filename, content_type, audio_bytes),
+            f"--{boundary}--\r\n".encode("utf-8"),
+        ])
+
+        http_request = request.Request(
+            OPENAI_TRANSCRIBE_ENDPOINT,
+            data=body,
+            headers={
+                "Authorization": f"Bearer {api_key}",
+                "Content-Type": f"multipart/form-data; boundary={boundary}",
+            },
+            method="POST",
+        )
+        with request.urlopen(http_request, timeout=120) as response:
+            return json.loads(response.read().decode("utf-8"))
+
+    @staticmethod
+    def _multipart_field(boundary: str, name: str, value: str) -> bytes:
+        return (
+            f"--{boundary}\r\n"
+            f'Content-Disposition: form-data; name="{name}"\r\n\r\n'
+            f"{value}\r\n"
+        ).encode("utf-8")
+
+    @staticmethod
+    def _multipart_file(boundary: str, name: str, filename: str, content_type: str, data: bytes) -> bytes:
+        header = (
+            f"--{boundary}\r\n"
+            f'Content-Disposition: form-data; name="{name}"; filename="{filename}"\r\n'
+            f"Content-Type: {content_type}\r\n\r\n"
+        ).encode("utf-8")
+        return header + data + b"\r\n"
+
     def _write_temp_wav(self, audio_data: np.ndarray, sr: int) -> str:
         with tempfile.NamedTemporaryFile(suffix=".wav", delete=False) as f:
             sf.write(f.name, audio_data, sr)
+            return f.name
+
+    def _write_temp_flac(self, audio_data: np.ndarray, sr: int) -> str:
+        with tempfile.NamedTemporaryFile(suffix=".flac", delete=False) as f:
+            sf.write(f.name, audio_data, sr, format="FLAC")
             return f.name
 
     def _trim_non_speech_edges(self, audio_data: np.ndarray, sr: int) -> tuple[np.ndarray, dict]:

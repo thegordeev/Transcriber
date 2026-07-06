@@ -3,6 +3,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 import json
+import tempfile
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -102,6 +103,55 @@ class V2BackendContractTests(unittest.TestCase):
         self.assertEqual(captured["body"]["model"], "gpt-5.4-nano")
         self.assertIn("input", captured["body"])
 
+    def test_openai_transcribe_mode_posts_audio_to_transcription_endpoint(self):
+        from postprocessor import PostprocessorSettings
+        from transcriber import Transcriber
+
+        captured = {}
+
+        class EmptyModelsManager:
+            def get_loaded_model(self, variant):
+                return None
+
+        class FakeResponse:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, exc_type, exc, tb):
+                return False
+
+            def read(self):
+                return json.dumps({"text": "Cloud transcript"}).encode("utf-8")
+
+        def fake_urlopen(req, timeout):
+            captured["url"] = req.full_url
+            captured["auth"] = req.headers.get("Authorization")
+            captured["body"] = req.data
+            return FakeResponse()
+
+        settings = PostprocessorSettings(enabled=False, api_key="test-key")
+
+        with tempfile.NamedTemporaryFile(suffix=".wav") as audio_file:
+            import numpy as np
+            import soundfile as sf
+
+            samples = np.zeros(16000, dtype=np.float32)
+            sf.write(audio_file.name, samples, 16000)
+
+            with patch("transcriber.request.urlopen", fake_urlopen):
+                result = Transcriber(EmptyModelsManager()).transcribe_file(
+                    audio_file.name,
+                    postprocessor_settings=settings,
+                    asr_mode="openai",
+                )
+
+        self.assertEqual(result["text"], "Cloud transcript.")
+        self.assertEqual(result["asr_mode"], "openai")
+        self.assertEqual(captured["url"], "https://api.openai.com/v1/audio/transcriptions")
+        self.assertEqual(captured["auth"], "Bearer test-key")
+        self.assertIn(b'name="model"', captured["body"])
+        self.assertIn(b"gpt-4o-transcribe", captured["body"])
+
 
 class V2SwiftContractTests(unittest.TestCase):
     def test_swift_settings_expose_llm_prompt_not_asr_picker(self):
@@ -116,12 +166,18 @@ class V2SwiftContractTests(unittest.TestCase):
         self.assertIn("llmPostprocessorAPIKey", app_state)
         self.assertNotIn("UserDefaults.standard.set(llmPostprocessorAPIKey", app_state)
         self.assertIn("llmPostprocessorPrompt", app_state)
+        self.assertIn("GPT-5.4 nano", settings_view)
+        self.assertIn("gpt-5.4-nano", settings_view)
+        self.assertIn("GPT-4o Transcribe", settings_view)
+        self.assertIn("openai", settings_view)
+        self.assertIn("https://api.openai.com/v1/responses", settings_view)
+        self.assertNotIn('savedModel == "gpt-5.4-nano"', app_state)
         self.assertIn("llm_api_key", service)
         self.assertIn("llm_prompt", service)
         self.assertIn("llmHealthCheck", service)
         self.assertIn("PYTHONDONTWRITEBYTECODE", app_delegate)
         self.assertIn("SecItemAdd", keychain)
-        self.assertIn("Whisper large-v3 + GigaAM v3 E2E RNNT", settings_view)
+        self.assertIn("Whisper + GigaAM", settings_view)
         self.assertNotIn("ModelRowView", settings_view)
         self.assertNotIn("activeModelID", settings_view)
 
